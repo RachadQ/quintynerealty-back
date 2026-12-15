@@ -46,8 +46,8 @@
 - L179 `ensure_folder`
 - L194 `establish`
 - L213 `upload`
-- L241 `rename_file`
-- L258 `download`
+- L243 `rename_file`
+- L260 `download`
 
 ## `app/services/product_lookup.py`
 
@@ -89,12 +89,13 @@
 
 ## `app/services/receipt_sync.py`
 
-- L20 `bucket`
-- L24 `read_file`
-- L29 `send`
-- L35 `drain`
-- L73 `reconnect`
-- L79 `worker`
+- L21 `bucket`
+- L25 `read_file`
+- L30 `send`
+- L36 `release_copy`
+- L48 `drain`
+- L91 `reconnect`
+- L97 `worker`
 
 ## `app/services/trip_spreadsheet.py`
 

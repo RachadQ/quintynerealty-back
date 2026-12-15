@@ -77,7 +77,8 @@ def _street_tokens(value: str) -> set[str]:
         street.append(token)
         if token in suffixes:
             found_suffix = True
-    return set(street)
+    compass = {"west": "w", "east": "e", "north": "n", "south": "s"}
+    return {compass.get(word, word) for word in street}
 
 
 def _address_label(value: str, postal_code: str = "") -> str:
@@ -110,6 +111,7 @@ class InsuranceUpdate(BaseModel):
 
 
 class TripCreate(BaseModel):
+    save_for_reuse: bool = False
     purpose: Literal["business", "personal"] = "business"
     receipt_id: UUID | None = None
     distance_km: float = Field(gt=0, le=100000, allow_inf_nan=False)
@@ -119,7 +121,14 @@ class TripCreate(BaseModel):
     end_location: str = Field(default="", max_length=300)
 
 
+class RoutePoint(BaseModel):
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+
+
 class RouteRequest(BaseModel):
+    start_point: RoutePoint | None = None
+    end_point: RoutePoint | None = None
     start_location: str = Field(min_length=3, max_length=300)
     end_location: str = Field(min_length=3, max_length=300)
 
@@ -330,7 +339,7 @@ async def place_suggestions(q: str, _: dict = Depends(require_permission("RECEIP
 
 
 @router.get("")
-async def list_vehicles(_: dict = Depends(require_permission("RECEIPTS_READ"))):
+async def list_vehicles(actor: dict = Depends(require_permission("RECEIPTS_READ"))):
     db = get_database()
     vehicles = [item async for item in db.vehicles.find({"deleted_at": None}).sort("name", 1)]
     if not vehicles:
@@ -353,7 +362,11 @@ async def list_vehicles(_: dict = Depends(require_permission("RECEIPTS_READ"))):
     for vehicle in vehicles:
         vehicle_receipts = receipts_by_vehicle[vehicle["_id"]]
         vehicle_trips = trips_by_vehicle[vehicle["_id"]]
-        result.append({**serialize(vehicle), "fuel": fuel_summary(vehicle, vehicle_receipts, vehicle_trips),
+        saved = [
+            serialize({key: trip[key] for key in ("_id", "start_location", "end_location", "distance_km", "purpose")})
+            for trip in vehicle_trips if trip.get("save_for_reuse") and trip.get("created_by") == actor["_id"]
+        ]
+        result.append({**serialize(vehicle), "saved_trips": saved, "fuel": fuel_summary(vehicle, vehicle_receipts, vehicle_trips),
                        "receipt_usage": receipt_usage(vehicle, vehicle_receipts, vehicle_trips),
                        "insurance": insurance_summary(vehicle, vehicle_trips, date.today().year)})
     return result
@@ -440,7 +453,10 @@ async def create_trip(vehicle_id: UUID, payload: TripCreate,
     usage = receipt_usage(vehicle, receipts, trips)
     current_receipt = next((UUID(row["receipt_id"]) for row in usage if row["remaining_litres"] > 0), None)
     now = utcnow()
+    if payload.save_for_reuse and not (payload.start_location.strip() and payload.end_location.strip()):
+        raise HTTPException(422, "Enter both addresses to save a reusable trip")
     trip = {"_id": uuid4(), "vehicle_id": vehicle_id, "receipt_id": current_receipt,
+            "save_for_reuse": payload.save_for_reuse,
             "distance_km": payload.distance_km, "purpose": payload.purpose,
             "occurred_at": datetime.combine(payload.occurred_at, time.min, tzinfo=timezone.utc),
             "notes": payload.notes.strip(), "start_location": payload.start_location.strip(),
@@ -448,6 +464,8 @@ async def create_trip(vehicle_id: UUID, payload: TripCreate,
             "updated_at": now, "deleted_at": None}
     await db.vehicle_trips.insert_one(trip)
     await write_audit("VEHICLE_TRIP_CREATED", actor["_id"], "vehicle_trip", trip["_id"])
+    if payload.save_for_reuse:
+        await write_audit("TRIP_BOOKMARK_CREATED", actor["_id"], "vehicle_trip", trip["_id"])
     result = serialize(trip)
     result["spreadsheet_sync"] = await sync_safely(trip)
     return result
@@ -464,7 +482,22 @@ async def retry_trip_spreadsheet(vehicle_id: UUID, trip_id: UUID,
     return result
 
 
-async def _geocode(client: httpx.AsyncClient, address: str) -> tuple[float, float, str]:
+@router.delete("/{vehicle_id}/trips/{trip_id}/bookmark", status_code=204)
+async def remove_bookmark(vehicle_id: UUID, trip_id: UUID,
+                          actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    result = await get_database().vehicle_trips.update_one(
+        {"_id": trip_id, "vehicle_id": vehicle_id, "created_by": actor["_id"],
+         "deleted_at": None, "save_for_reuse": True},
+        {"$unset": {"save_for_reuse": ""}, "$set": {"updated_at": utcnow()}},
+    )
+    if not result.modified_count:
+        raise HTTPException(404, "Saved trip not found")
+    await write_audit("TRIP_BOOKMARK_REMOVED", actor["_id"], "vehicle_trip", trip_id)
+
+
+async def _geocode(client: httpx.AsyncClient, address: str, point: RoutePoint | None = None) -> tuple[float, float, str]:
+    if point is not None:
+        return point.longitude, point.latitude, address
     cached = _coordinate_cache.get(address.casefold())
     if cached is not None:
         return cached
@@ -485,8 +518,8 @@ async def route_distance(payload: RouteRequest, _: dict = Depends(require_permis
     try:
         client = _client()
         start, end = await asyncio.gather(
-            _geocode(client, payload.start_location.strip()),
-            _geocode(client, payload.end_location.strip()),
+            _geocode(client, payload.start_location.strip(), payload.start_point),
+            _geocode(client, payload.end_location.strip(), payload.end_point),
         )
         route = await client.get(f"https://router.project-osrm.org/route/v1/driving/{start[0]},{start[1]};{end[0]},{end[1]}",
                                  params={"overview": "false", "alternatives": "false"}, timeout=8)
@@ -498,4 +531,4 @@ async def route_distance(payload: RouteRequest, _: dict = Depends(require_permis
         raise HTTPException(422, "No driving route was found between these locations")
     return {"distance_km": round(routes[0]["distance"] / 1000, 1),
             "start_location": start[2], "end_location": end[2],
-            "provider": "Natural Resources Canada / OSRM"}
+            "provider": "OSRM"}

@@ -4,7 +4,7 @@ FastAPI backend for Quintyne Realty inc, with MongoDB Atlas.
 
 ## Security
 
-- Signed cookie sessions and permission checks; external sign-in is not configured yet
+- Signed cookie sessions, Google sign-in and permission checks
 - Short-lived signed JWT sessions in `HttpOnly` cookies
 - CSRF double-submit validation for cookie-authenticated mutations
 - Token revocation on logout, MongoDB TTL cleanup, RBAC/PBAC permission dependencies
@@ -12,27 +12,73 @@ FastAPI backend for Quintyne Realty inc, with MongoDB Atlas.
 - Soft deletion, immutable audit events, unique identities, production startup checks
 - Secrets are environment-only; Swagger is disabled in production
 
-## Run locally
+## Run locally on Windows
+
+Use two PowerShell terminals. These commands assume the repositories are in `D:\Dev\quintynerealty\back` and `D:\Dev\quintynerealty\front`. Adjust the paths if needed. Install Python 3.12, Node.js 22.12+ with npm, and start MongoDB locally or use a development Atlas database.
+
+### First-time backend setup
 
 ```powershell
-Copy-Item .env.example .env
-# Set the Atlas URI, public HTTPS origins, strong secrets.
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements-local.txt
-python -m uvicorn server:app --host 127.0.0.1 --port 8002
+Set-Location D:\Dev\quintynerealty\back
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48)); print(secrets.token_urlsafe(48))"
 ```
+
+Use the two generated values for `JWT_SECRET` and `SESSION_SECRET` in `back/.env`. Replace the production defaults with the settings below. For Atlas, use your development connection string including the database name. Keep secrets out of Git.
+
+```dotenv
+APP_ENV=development
+DEV_AUTH_BYPASS=true
+MONGODB_URI=mongodb://127.0.0.1:27017/quintyne_realty_dev
+FRONTEND_URL=http://127.0.0.1:5174
+CORS_ALLOWED_ORIGINS=http://127.0.0.1:5174
+TRUSTED_HOSTS=127.0.0.1,localhost
+AUTH_COOKIE_SECURE=false
+SESSION_COOKIE_SECURE=false
+AUTH_COOKIE_SAMESITE=lax
+```
+
+Use this login bypass and HTTP cookie configuration only on a loopback development machine. MongoDB is still required.
+
+### Terminal 1 - start the API
+
+```powershell
+Set-Location D:\Dev\quintynerealty\back
+.\.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8002 --reload
+```
+
+Leave this terminal running. Open [API health](http://127.0.0.1:8002/health) and check for `"database": "connected"`. If it fails, check MongoDB and the database name in `MONGODB_URI`.
+
+### Terminal 2 - start the frontend
+
+```powershell
+Set-Location D:\Dev\quintynerealty\front
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+npm.cmd ci
+```
+
+Set these values in `front/.env` before starting Vite.
+
+```dotenv
+VITE_API_URL=http://127.0.0.1:8002
+VITE_AUTH_MODE=bypass
+```
+
+```powershell
+npm.cmd run dev
+```
+
+Open [Quintyne Realty](http://127.0.0.1:5174) and select **Sign in as Local Developer**. For Google sign-in, configure the backend Google OAuth client and an active user instead.
+
+### Start again
+
+With MongoDB running, repeat the two `Set-Location` commands in separate terminals and run the Uvicorn and `npm.cmd run dev` commands above. Repeat dependency installation when the requirements or lockfile change. Press **Ctrl+C** in each terminal to stop the servers.
 
 Production mode fails startup if MongoDB, secure cookie settings, HTTPS origins, or strong secrets are missing or invalid. API documentation endpoints are disabled.
 
 For localhost development only, `APP_ENV=development` and `DEV_AUTH_BYPASS=true` may be used with loopback-only frontend, CORS, and trusted-host values. This enables local development access but never bypasses MongoDB. The application rejects public development origins and rejects the bypass whenever `APP_ENV=production`.
-
-Seed the first administrator after configuring MongoDB:
-
-```powershell
-$env:ADMIN_EMAIL="admin@example.com"
-python scripts/seed_admin.py
-```
 
 MongoDB creates the required collections and indexes during application startup. Use a replica set in production for durability and transactions, TLS-enabled `mongodb+srv://` credentials from a secret manager, network allowlists, encryption at rest, and a least-privilege database user.
 

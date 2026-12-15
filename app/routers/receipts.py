@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
+from gridfs.errors import CorruptGridFile, NoFile
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
@@ -472,8 +473,15 @@ async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_perm
     if document is None:
         raise HTTPException(404, "Document not found")
     if document.get("onedrive_pending"):
-        content = await receipt_sync.read_file(receipt_id)
-        return Response(content, media_type=document["mime_type"], headers={"Cache-Control": "private, no-store"})
+        try:
+            content = await receipt_sync.read_file(receipt_id)
+            return Response(content, media_type=document["mime_type"], headers={"Cache-Control": "private, no-store"})
+        except (NoFile, CorruptGridFile):
+            # Sync may have committed the remote ID and removed the copy during this request.
+            document = await get_database().receipts.find_one(
+                {"_id": receipt_id, "document_type": "receipt", "deleted_at": None, "storage_provider": "onedrive"})
+            if not document:
+                raise HTTPException(503, "Receipt image temporarily unavailable") from None
     if document.get("storage_provider") == "onedrive":
         content = await onedrive.download(document["drive_id"], document["file_id"])
         return Response(content, media_type=document.get("mime_type") or "application/octet-stream",

@@ -81,6 +81,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await remove_login_history(db)
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
     await db.receipts.create_indexes([
+        IndexModel([("outbox_cleanup", ASCENDING)], sparse=True),
         IndexModel([("onedrive_pending", ASCENDING), ("deleted_at", ASCENDING), ("sync_after", ASCENDING)]),
         IndexModel([("deleted_at", ASCENDING), ("incurred_at", DESCENDING)]),
         IndexModel([("deleted_at", ASCENDING), ("document_type", ASCENDING), ("category", ASCENDING),

@@ -5,6 +5,7 @@ import time
 from datetime import timedelta
 from uuid import uuid4
 
+from gridfs.errors import NoFile
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from pymongo import ReturnDocument
 
@@ -32,8 +33,23 @@ async def send(receipt_id, content, filename, mime, date, category):
     return await asyncio.wait_for(onedrive.upload(content, filename, mime, folders, receipt_id=receipt_id), 75)
 
 
+async def release_copy(receipts, key):
+    # The receipt already points to OneDrive. An interrupted cleanup is safe to repeat.
+    try:
+        await bucket().delete(key)
+    except NoFile:
+        pass
+    except Exception as exc:
+        logger.warning("Receipt outbox cleanup deferred (%s)", type(exc).__name__)
+        return
+    await receipts.update_one({"_id": key, "outbox_cleanup": True}, {"$unset": {"outbox_cleanup": ""}})
+
+
 async def drain():
     receipts = get_database().receipts
+    cleanup = {"outbox_cleanup": True, "storage_provider": "onedrive", "onedrive_pending": False}
+    async for row in receipts.find(cleanup, {"_id": 1}).limit(20):
+        await release_copy(receipts, row["_id"])
     if not await onedrive.connected():
         return 0
     completed = 0
@@ -53,6 +69,8 @@ async def drain():
         claim = {**pending, "_id": key, "sync_lease": lease}
         try:
             content = await read_file(key)
+            if not content or len(content) != item["size_bytes"]:
+                raise ValueError("Incomplete queued receipt")
             result = await send(key, content, item["filename"], item["mime_type"], item["incurred_at"], item["category"])
         except Exception as exc:
             logger.warning("Receipt sync deferred (%s)", type(exc).__name__)
@@ -60,13 +78,13 @@ async def drain():
                                                        "sync_failed": True}, "$unset": {"sync_lease": ""}})
             break
         update = await receipts.update_one(claim, {
-            "$set": {**result, "storage_provider": "onedrive", "onedrive_pending": False, "updated_at": utcnow()},
+            "$set": {**result, "storage_provider": "onedrive", "onedrive_pending": False, "outbox_cleanup": True, "updated_at": utcnow()},
             "$unset": {"sync_after": "", "sync_lease": "", "sync_failed": "",
                        **({} if "web_url" in result else {"web_url": ""})}})
         if update.modified_count:
             completed += 1
             await write_audit("RECEIPT_SYNCED_TO_ONEDRIVE", None, "receipt", key)
-            await bucket().delete(key)
+            await release_copy(receipts, key)
     return completed
 
 

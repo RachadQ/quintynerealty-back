@@ -231,6 +231,8 @@ async def upload(content: bytes, filename: str, mime_type: str, folders: list[st
         if response.status_code not in {200, 201}:
             raise HTTPException(502, "OneDrive receipt upload failed")
         item = response.json()
+        if receipt_id and (not item.get("id") or item.get("size") != len(content)):
+            raise HTTPException(502, "OneDrive did not confirm the complete receipt")
     result = {'file_id': item['id'], 'drive_id': connection['drive_id']}
     url = safe_web_url(item.get('webUrl', ''))
     if url:
