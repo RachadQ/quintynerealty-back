@@ -1,5 +1,16 @@
 # Backend agent guidance
 
+## Working in this repository
+
+- Start with `.agents/project-index.md` and search the relevant folder map under `.agents/code-map/` for the symbol or route. Check current source before editing. Update affected map entries when symbols move or change.
+- Read the relevant sections of `.agents/rules/project-guidelines.md` and `.agents/rules/project-structure.md`. Paths in this guide are relative to the repository root.
+- Keep plans short and searches focused. Reuse existing findings and avoid unrelated scans, refactors, dependency changes and formatting churn. Delegate only when requested.
+- Trace the affected workflow from the triggering action through callbacks, API contracts, persistence and error handling. Check the other repository when changing a shared field or endpoint.
+- Give each module one clear responsibility. Preserve public interfaces and follow the existing directory layout. Ask before destructive database or infrastructure changes.
+- Run targeted checks and `git diff --check`. Report changed files, checks, results and any limitations. Distinguish existing failures from new ones.
+- Keep the agent entry files in sync when changing shared instructions. They are AGENTS.md, CLAUDE.md, GEMINI.md, antigravity.md and .github/copilot-instructions.md.
+- Consult `.agents/rules/backend_architecture.md` for service boundaries and persistence.
+
 This FastAPI application serves the Quintyne Realty inc React client. It uses MongoDB, signed cookie sessions, Microsoft OAuth, CSRF protection, RBAC, and immutable audit events.
 
 ## Commands
