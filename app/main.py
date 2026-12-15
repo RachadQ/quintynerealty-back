@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 import time
@@ -10,6 +11,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import get_settings
+from app.services import receipt_sync
 from app.database import (DatabaseUnavailableError, close_database, connect_database,
                           database_is_available, get_database)
 from app.routers.auth import router as auth_router
@@ -29,11 +31,13 @@ logger = logging.getLogger(settings.service_name)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     database_connected = False
+    sync_task = None
     try:
         await connect_database()
         database_connected = True
         logger.info("MongoDB connection established")
         start_preview_worker()
+        sync_task = asyncio.create_task(receipt_sync.worker())
     except Exception as exc:
         if settings.app_env != "development":
             raise
@@ -41,6 +45,9 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        if sync_task is not None:
+            sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
         if database_connected:
             await stop_preview_worker()
         await close_external_client()

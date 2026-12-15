@@ -1,5 +1,5 @@
 import asyncio
-import calendar
+import logging
 import re
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta, timezone
@@ -22,9 +22,9 @@ from app.database import get_database
 from app.models import serialize, utcnow
 from app.security import require_permission
 from app.services.drive import DriveStorage
-from app.services import onedrive
+from app.services import onedrive, receipt_sync
 from app.services.ocr import extract_text, suggested_total, suggested_vendor, suggested_hst
-from app.services.receipt_items import parse_items, selected_total
+from app.services.receipt_items import ReceiptItem, business_totals, parse_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -77,6 +77,8 @@ def _activity_filter(value: str) -> dict:
 
 
 class ReceiptUpdate(BaseModel):
+    line_items: list[ReceiptItem] | None = Field(None, max_length=300)
+    hst_rate_bps: int | None = Field(None, ge=0, le=10000)
     business_activity: BusinessActivity | None = None
     vendor: str | None = Field(default=None, max_length=160)
     amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -271,6 +273,7 @@ async def upload_receipt(
     hst_reviewed: bool = Form(False),
     business_activity: BusinessActivity = Form("other"),
     line_items: str | None = Form(None),
+    hst_rate_bps: int | None = Form(None, ge=0, le=10000),
     receipt_total: float | None = Form(None, ge=0, allow_inf_nan=False),
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
@@ -306,41 +309,61 @@ async def upload_receipt(
             reviewed_items = parse_items(line_items)
         except ValueError:
             raise HTTPException(422, "Invalid receipt items") from None
-        if reviewed_items:
+        if reviewed_items and hst_rate_bps is None:
             recorded_amount = selected_total(reviewed_items)
             if recorded_amount < 0:
                 raise HTTPException(422, "Selected business total cannot be negative")
             if recorded_hst is not None and recorded_hst > recorded_amount:
                 raise HTTPException(422, "Business HST cannot exceed selected business total")
+    if hst_rate_bps is not None:
+        if not reviewed_items:
+            raise HTTPException(422, "Add items before applying an HST rate")
+        try:
+            recorded_amount, recorded_hst = business_totals(reviewed_items, hst_rate_bps)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
     if recorded_hst is not None and recorded_amount is not None and recorded_hst > recorded_amount:
         raise HTTPException(422, "HST cannot exceed the business total")
     year = str(incurred_at.year)
     drive_data: dict[str, str] = {}
-    storage_provider = "local"
+    receipt_id = uuid4()
+    storage_provider = "gridfs"
     if await onedrive.connected():
-        drive_data = await onedrive.upload(content, filename, mime_type, [year,
-            "Business Expenses" if category == "job_expense" else category.replace("_", " ").title(),
-            f"{incurred_at.month:02d} - {calendar.month_name[incurred_at.month]}"])
-        storage_provider = "onedrive"
-    elif settings.google_drive_credentials_json and settings.google_drive_root_folder_id:
-        drive = DriveStorage(settings.google_drive_credentials_json, settings.google_drive_root_folder_id)
-        folders = ["Receipts", year, category.replace("_", " ").title()]
-        drive_data = await asyncio.to_thread(drive.upload, content, filename, file.content_type, folders)
-        storage_provider = "google_drive"
-    else:
-        target = Path(settings.local_upload_directory) / "Receipts" / year / category
-        target.mkdir(parents=True, exist_ok=True)
-        path = target / f"{uuid4()}-{filename}"
-        await asyncio.to_thread(path.write_bytes, content)
-        drive_data = {"local_path": str(path)}
+        try:
+            drive_data = await receipt_sync.send(receipt_id, content, filename, mime_type, incurred_at, category)
+            storage_provider = "onedrive"
+        except Exception as exc:
+            logging.getLogger(__name__).warning("OneDrive upload deferred (%s)", type(exc).__name__)
+    queue = {}
+    if storage_provider != "onedrive":
+        queue = {"onedrive_pending": True, "sync_after": utcnow()}
+        if settings.google_drive_credentials_json and settings.google_drive_root_folder_id:
+            try:
+                drive = DriveStorage(settings.google_drive_credentials_json, settings.google_drive_root_folder_id)
+                folders = ["Receipts", year, category.replace("_", " ").title()]
+                drive_data = await asyncio.to_thread(drive.upload, content, filename, mime_type, folders)
+                storage_provider = "google_drive"
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Drive fallback unavailable (%s)", type(exc).__name__)
+        else:
+            # Local disk may be read-only or ephemeral in serverless deployments.
+            with suppress(OSError):
+                target = Path(settings.local_upload_directory) / "Receipts" / year / category
+                target.mkdir(parents=True, exist_ok=True)
+                path = target / f"{receipt_id.hex}-{filename}"
+                await asyncio.to_thread(path.write_bytes, content)
+                drive_data = {"local_path": str(path)}
+                storage_provider = "local"
+        await receipt_sync.bucket().upload_from_stream_with_id(receipt_id, filename, content)
     now = utcnow()
     cleaned_currency = "CAD" if not currency or currency.upper()[:3] == "CHF" else currency.upper()[:3]
     document = {
-        "_id": uuid4(), "document_type": document_type, "transaction_type": transaction_type,
+        "_id": receipt_id, **queue, "document_type": document_type, "transaction_type": transaction_type,
         "business_activity": business_activity, "line_items": reviewed_items, "receipt_total": receipt_total,
+        "hst_rate_bps": hst_rate_bps,
         "category": category, "vendor": vendor or detected_vendor, "amount": recorded_amount, "hst_amount": round(recorded_hst, 2) if recorded_hst is not None else None,
         "currency": cleaned_currency, "incurred_at": datetime.combine(incurred_at, time.min, tzinfo=timezone.utc),
-        "filename": filename, "mime_type": file.content_type, "size_bytes": len(content), "ocr_text": ocr_text,
+        "filename": filename, "mime_type": mime_type, "size_bytes": len(content), "ocr_text": ocr_text,
         "vehicle_id": vehicle_id, "fuel_litres": fuel_litres,
         "storage_provider": storage_provider, **drive_data, "created_by": actor["_id"], "created_at": now,
         "updated_at": now, "deleted_at": None,
@@ -360,6 +383,7 @@ async def upload_receipt_from_preview(
     hst_reviewed: bool = Form(False),
     business_activity: BusinessActivity = Form("other"),
     line_items: str | None = Form(None),
+    hst_rate_bps: int | None = Form(None, ge=0, le=10000),
     receipt_total: float | None = Form(None, ge=0, allow_inf_nan=False),
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
@@ -390,7 +414,8 @@ async def upload_receipt_from_preview(
             vendor=vendor, currency=currency,
             vehicle_id=vehicle_id, fuel_litres=fuel_litres,
             business_activity=business_activity, hst_amount=hst_amount, hst_reviewed=hst_reviewed,
-            ocr_text_override=reviewed_text, line_items=line_items, receipt_total=receipt_total, actor=actor,
+            ocr_text_override=reviewed_text, line_items=line_items, receipt_total=receipt_total,
+            hst_rate_bps=hst_rate_bps, actor=actor,
         )
     except Exception:
         await db.ocr_preview_jobs.update_one(
@@ -446,6 +471,9 @@ async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_perm
     document = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
     if document is None:
         raise HTTPException(404, "Document not found")
+    if document.get("onedrive_pending"):
+        content = await receipt_sync.read_file(receipt_id)
+        return Response(content, media_type=document["mime_type"], headers={"Cache-Control": "private, no-store"})
     if document.get("storage_provider") == "onedrive":
         content = await onedrive.download(document["drive_id"], document["file_id"])
         return Response(content, media_type=document.get("mime_type") or "application/octet-stream",
@@ -487,6 +515,13 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
     changes = payload.model_dump(exclude_none=True)
     if "hst_amount" in payload.model_fields_set:
         changes["hst_amount"] = payload.hst_amount
+    if "line_items" in changes or "hst_rate_bps" in changes:
+        if not changes.get("line_items") or "hst_rate_bps" not in changes:
+            raise HTTPException(422, "Provide receipt items and an HST rate together")
+        try:
+            changes["amount"], changes["hst_amount"] = business_totals(changes["line_items"], changes["hst_rate_bps"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
     if "category" in changes and changes["category"] not in CATEGORIES:
         raise HTTPException(422, "Invalid category")
     if "transaction_type" in changes and changes["transaction_type"] not in {"expense", "income"}:
@@ -497,6 +532,8 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
         current = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
         if current is None:
             raise HTTPException(404, "Receipt not found")
+        if current.get("hst_rate_bps") is not None and "line_items" not in changes:
+            raise HTTPException(422, "Edit the business items and HST rate to change this total")
         tax = changes.get("hst_amount", current.get("hst_amount"))
         total = changes.get("amount", current.get("amount"))
         if tax is not None and total is not None and tax > total:

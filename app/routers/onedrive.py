@@ -6,14 +6,14 @@ import logging
 from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from app.audit import write_audit
 from app.config import get_settings
 from app.database import get_database
 from app.security import get_current_user
-from app.services import onedrive
+from app.services import onedrive, receipt_sync
 
 router = APIRouter(tags=['OneDrive storage'])
 
@@ -72,7 +72,7 @@ async def connect(request: Request, user: dict = Depends(admin)):
 
 
 @router.get('/auth/microsoft/callback')
-async def callback(request: Request, state: str = '', code: str = '', error: str = ''):
+async def callback(request: Request, background: BackgroundTasks, state: str = '', code: str = '', error: str = ''):
     pending = request.session.pop('onedrive_oauth', None)
     if not pending or not state or not secrets.compare_digest(state, pending['state']) or time.time() - pending['created'] > 600:
         raise HTTPException(400, 'OneDrive connection expired or could not be verified. Start again from Receipts')
@@ -86,5 +86,11 @@ async def callback(request: Request, state: str = '', code: str = '', error: str
     tokens = await onedrive.token_request({'grant_type': 'authorization_code', 'code': code,
         'redirect_uri': settings.microsoft_redirect_uri, 'code_verifier': pending['verifier'], 'scope': onedrive.SCOPES})
     await onedrive.establish(tokens, user_id)
+    background.add_task(receipt_sync.reconnect)
     await write_audit('ONEDRIVE_CONNECTED', user_id, 'cloud_storage')
     return RedirectResponse(settings.frontend_url + '/?onedrive=connected', status_code=303)
+
+
+@router.post('/storage/onedrive/sync')
+async def sync_receipts(user: dict = Depends(admin)):
+    return {'uploaded': await receipt_sync.drain()}

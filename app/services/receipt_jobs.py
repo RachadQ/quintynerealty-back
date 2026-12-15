@@ -12,7 +12,7 @@ from pymongo import ReturnDocument
 from app.database import get_database
 from app.models import utcnow
 from app.services.ocr import extract_document, suggested_fields, warm_ocr_engine
-from app.services.receipt_items import extract_items
+from app.services.receipt_items import extract_items, printed_hst_rate
 
 logger = logging.getLogger(__name__)
 _worker_task: asyncio.Task[None] | None = None
@@ -114,6 +114,7 @@ async def _process_job(job: dict[str, Any]) -> None:
                 "message": "OCR preview currently supports receipt images; PDF files can still be stored.",
             }
         result.update(await extract_items(content, job["mime_type"], result["ocr_text"], result.get("suggested_amount")))
+        result["hst_rate_bps"] = printed_hst_rate(result["ocr_text"])
         await db.ocr_preview_jobs.update_one(
             {"_id": job["_id"], "status": "processing"},
             {"$set": {"status": "completed", "result": result, "completed_at": utcnow(),

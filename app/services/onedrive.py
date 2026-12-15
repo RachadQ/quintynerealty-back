@@ -153,11 +153,15 @@ async def access_token() -> tuple[str, dict]:
         if expires <= utcnow() + timedelta(seconds=60):
             refreshed = await token_request({'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'scope': SCOPES})
             refreshed.setdefault('refresh_token', tokens['refresh_token'])
-            await get_database().cloud_connections.update_one({'_id': CONNECTION_ID}, {'$set': {
+            # A reconnect in another worker must win over an old token refresh.
+            updated = await get_database().cloud_connections.update_one(
+                {'_id': CONNECTION_ID, 'encrypted_tokens': connection['encrypted_tokens']}, {'$set': {
                 'encrypted_tokens': encrypt_tokens(refreshed),
                 'expires_at': utcnow() + timedelta(seconds=int(refreshed.get('expires_in', 3600))),
                 'updated_at': utcnow(),
             }})
+            if not updated.matched_count:
+                raise HTTPException(503, "OneDrive connection changed. Retry the upload")
             tokens = refreshed
         return tokens['access_token'], connection
 
@@ -206,15 +210,24 @@ async def establish(tokens: dict, user_id) -> None:
     }}, upsert=True)
 
 
-async def upload(content: bytes, filename: str, mime_type: str, folders: list[str]) -> dict:
+async def upload(content: bytes, filename: str, mime_type: str, folders: list[str], *, receipt_id=None) -> dict:
     token, connection = await access_token()
     async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
         parent = connection['root_folder_id']
         for folder in folders:
             parent = await ensure_folder(client, token, connection['drive_id'], parent, folder)
-        unique_name = f'{uuid4().hex}-{filename}'
+        unique_name = f'{(receipt_id or uuid4()).hex}-{filename}'
         path = f'/drives/{quote(connection["drive_id"], safe="")}/items/{quote(parent, safe="")}:/{quote(unique_name, safe="") }:/content'
-        response = await graph_request(client, token, 'PUT', path, content=content, headers={'Content-Type': mime_type})
+        response = await graph_request(client, token, 'PUT', path, content=content,
+                                       params={'@microsoft.graph.conflictBehavior': 'fail'},
+                                       headers={'Content-Type': mime_type})
+        if response.status_code == 409 and receipt_id:
+            # A previous PUT may have succeeded before its response was lost.
+            response = await graph_request(client, token, 'GET', path.removesuffix(':/content'))
+            if response.status_code != 200 or response.json().get('size') != len(content):
+                raise HTTPException(409, "OneDrive receipt conflict")
+            if await download(connection['drive_id'], response.json()['id']) != content:
+                raise HTTPException(409, "OneDrive receipt conflict")
         if response.status_code not in {200, 201}:
             raise HTTPException(502, "OneDrive receipt upload failed")
         item = response.json()
