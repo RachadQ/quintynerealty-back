@@ -1,3 +1,4 @@
+from datetime import timedelta
 import base64
 import hashlib
 import secrets
@@ -13,6 +14,7 @@ from app.audit import write_audit
 from app.config import get_settings
 from app.database import get_database
 from app.security import get_current_user
+from app.models import utcnow
 from app.services import onedrive, receipt_sync
 
 router = APIRouter(tags=['OneDrive storage'])
@@ -58,9 +60,17 @@ async def status(user: dict = Depends(get_current_user)):
 
 
 @router.get('/storage/onedrive/connect')
-async def connect(request: Request, user: dict = Depends(admin)):
+async def connect(request: Request, user: dict = Depends(admin), via_app: bool = False):
     onedrive.callback_origin()
     state = secrets.token_urlsafe(32)
+    if via_app:
+        # Microsoft returns to the registered API host. The browser session
+        # belongs to the app host, so bridge only this pending PKCE exchange.
+        state = 'app.' + state
+        await get_database().onedrive_callbacks.insert_one({
+            '_id': hashlib.sha256(state.encode()).hexdigest(), 'user_id': user['_id'],
+            'expires_at': utcnow() + timedelta(minutes=10),
+        })
     verifier = secrets.token_urlsafe(64)
     request.session['onedrive_oauth'] = {'state': state, 'verifier': verifier, 'created': time.time(), 'user_id': str(user['_id'])}
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
@@ -73,6 +83,35 @@ async def connect(request: Request, user: dict = Depends(admin)):
 
 @router.get('/auth/microsoft/callback')
 async def callback(request: Request, background: BackgroundTasks, state: str = '', code: str = '', error: str = ''):
+    if state.startswith('app.'):
+        key = hashlib.sha256(state.encode()).hexdigest()
+        saved = await get_database().onedrive_callbacks.update_one(
+            {'_id': key, 'expires_at': {'$gt': utcnow()}, 'response': {'$exists': False}},
+            {'$set': {'response': onedrive.encrypt_tokens({'code': code, 'error': error})}},
+        )
+        if not saved.modified_count:
+            raise HTTPException(400, 'OneDrive request expired or already completed')
+        return RedirectResponse(get_settings().frontend_url.rstrip('/') + '/api/auth/microsoft/finish', status_code=303)
+    return await finish_connection(request, background, state, code, error)
+
+
+@router.get('/auth/microsoft/finish')
+async def finish_app_connection(request: Request, background: BackgroundTasks, user: dict = Depends(admin)):
+    pending = request.session.get('onedrive_oauth', {})
+    state = pending.get('state', '')
+    if not state.startswith('app.') or pending.get('user_id') != str(user['_id']):
+        raise HTTPException(400, 'OneDrive request does not match this session')
+    saved = await get_database().onedrive_callbacks.find_one_and_delete({
+        '_id': hashlib.sha256(state.encode()).hexdigest(), 'user_id': user['_id'],
+        'expires_at': {'$gt': utcnow()}, 'response': {'$exists': True},
+    })
+    if not saved:
+        raise HTTPException(400, 'OneDrive request expired or already completed')
+    result = onedrive.decrypt_tokens(saved['response'])
+    return await finish_connection(request, background, state, result['code'], result['error'])
+
+
+async def finish_connection(request, background, state, code, error):
     pending = request.session.pop('onedrive_oauth', None)
     if not pending or not state or not secrets.compare_digest(state, pending['state']) or time.time() - pending['created'] > 600:
         raise HTTPException(400, 'OneDrive connection expired or could not be verified. Start again from Receipts')

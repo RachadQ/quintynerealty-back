@@ -65,8 +65,9 @@ def _street_tokens(value: str) -> set[str]:
     if tokens and tokens[0].isdigit():
         tokens = tokens[1:]
     aliases = {"tenth": "10th", "tneth": "10th", "street": "st", "road": "rd",
-               "avenue": "ave", "boulevard": "blvd", "drive": "dr"}
-    suffixes = {"st", "rd", "ave", "blvd", "dr", "line", "lane", "way", "court", "crescent"}
+               "avenue": "ave", "boulevard": "blvd", "drive": "dr",
+               "circle": "cir", "circ": "cir", "court": "ct", "crt": "ct", "crescent": "cres", "lane": "ln"}
+    suffixes = {"st", "rd", "ave", "blvd", "dr", "line", "ln", "way", "ct", "cres", "cir"}
     directions = {"east", "west", "north", "south", "e", "w", "n", "s"}
     street = []
     found_suffix = False
@@ -448,8 +449,8 @@ async def create_trip(vehicle_id: UUID, payload: TripCreate,
                           "category": "gas", "fuel_litres": {"$ne": None}}).to_list(length=None),
         db.vehicle_trips.find({"vehicle_id": vehicle_id, "deleted_at": None}).to_list(length=None),
     )
-    if not receipts:
-        raise HTTPException(422, "Add a gas receipt for this vehicle before logging trips")
+    # A trip can precede its first fuel receipt. Vehicle summaries recompute
+    # allocation from the full history whenever a receipt is added.
     usage = receipt_usage(vehicle, receipts, trips)
     current_receipt = next((UUID(row["receipt_id"]) for row in usage if row["remaining_litres"] > 0), None)
     now = utcnow()

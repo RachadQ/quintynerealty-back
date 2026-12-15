@@ -177,6 +177,8 @@ Canadian vehicle ratings are cached in memory and in a temporary disk cache reus
 Annual vehicle kilometres are calculated from non-deleted trips dated in the current calendar year, and update after logging a trip. Trips can be business or personal; older trips without a purpose are treated as business. The insurance business-use percentage uses logged business kilometres divided by all logged kilometres. Insurance estimates assume twelve months at the saved monthly cost and a complete driving log. Historical manually entered annual totals are retained in storage but no longer used for this calculation.
 
 
+You can log a trip before adding a gas receipt. Later, add the receipt with the same vehicle and fuel volume in litres. The app updates the fuel balance automatically. Log each trip only once.
+
 Gas receipt usage is automatic FIFO per vehicle: receipt date first, upload time to break ties. Trips are allocated chronologically and can consume fuel across multiple receipts. Existing trip distances are included regardless of their old manual receipt selection; stored history is retained. Exhausted receipts have zero remaining litres. Fuel used beyond recorded purchases remains visible in the vehicle overdrawn warning and is allocated when another receipt is added.
 
 
@@ -204,7 +206,7 @@ The spreadsheet is rebuilt from saved trip records, so retries do not duplicate 
 
 Configure `GOOGLE_OAUTH_CLIENT_ID` with the same public Web client ID used by Devante, or a separate Google OAuth Web client. Google Identity Services renders the sign-in button; no Google client secret is needed for this flow. Add `https://quintynerealty.vercel.app` to the Google client's Authorized JavaScript origins. Add the exact localhost frontend origin when testing locally.
 
-For the deployed backend set `FRONTEND_URL=https://quintynerealty.vercel.app`, `CORS_ALLOWED_ORIGINS=https://quintynerealty.vercel.app`, `AUTH_COOKIE_SECURE=true`, `SESSION_COOKIE_SECURE=true`, and `AUTH_COOKIE_SAMESITE=none`. Set frontend `VITE_API_URL=https://quintynerealty-back.vercel.app`. Redeploy both projects. Cross-site browser cookie restrictions may require same-site custom domains depending on browser policy.
+For the deployed backend set `FRONTEND_URL=https://quintynerealty.vercel.app`, `CORS_ALLOWED_ORIGINS=https://quintynerealty.vercel.app`, `AUTH_COOKIE_SECURE=true`, `SESSION_COOKIE_SECURE=true`, and `AUTH_COOKIE_SAMESITE=none`. The frontend proxies production requests under `/api` to keep mobile session cookies on the app host. Deploy the API first, then the frontend. Keep the registered Microsoft callback on the API host. The app completes the exchange using a signed session and a single-use encrypted response that expires after ten minutes.
 
 If startup reports `AUTH_COOKIE_SAMESITE: invalid value` or `expected lax, strict, or none`, set that variable to the plain text `none` in the backend deployment environment and redeploy. Do not include quotes or the `AUTH_COOKIE_SAMESITE=` prefix in the value. The backend normalizes capitalization and surrounding whitespace but rejects other values.
 

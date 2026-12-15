@@ -12,12 +12,14 @@
 
 ## `app/routers/onedrive.py`
 
-- L21 `RedactCallbackQuery`
-- L34 `admin`
-- L41 `status` `router.get('/storage/onedrive/status')`
-- L61 `connect` `router.get('/storage/onedrive/connect')`
-- L75 `callback` `router.get('/auth/microsoft/callback')`
-- L95 `sync_receipts` `router.post('/storage/onedrive/sync')`
+- L23 `RedactCallbackQuery`
+- L36 `admin`
+- L43 `status` `router.get('/storage/onedrive/status')`
+- L63 `connect` `router.get('/storage/onedrive/connect')`
+- L85 `callback` `router.get('/auth/microsoft/callback')`
+- L99 `finish_app_connection` `router.get('/auth/microsoft/finish')`
+- L114 `finish_connection`
+- L134 `sync_receipts` `router.post('/storage/onedrive/sync')`
 
 ## `app/routers/rbac.py`
 
@@ -58,32 +60,32 @@
 - L43 `_client`
 - L54 `close_external_client`
 - L61 `_street_tokens`
-- L84 `_address_label`
-- L93 `_matches_numbered_address`
-- L99 `VehicleCreate`
-- L109 `InsuranceUpdate`
-- L113 `TripCreate`
-- L124 `RoutePoint`
-- L129 `RouteRequest`
-- L136 `fuel_summary`
-- L150 `receipt_usage`
-- L185 `insurance_summary`
-- L202 `_read_catalog_cache`
-- L214 `_parse_catalog`
-- L221 `_write_catalog_cache`
-- L231 `_catalog`
-- L250 `vehicle_catalog` `router.get('/catalog')`
-- L270 `place_suggestions` `router.get('/place-suggestions')`
-- L342 `list_vehicles` `router.get('')`
-- L376 `create_vehicle` `router.post('', status_code=201)`
-- L392 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
-- L407 `set_default_vehicle` `router.patch('/{vehicle_id}/default')`
-- L422 `delete_vehicle` `router.delete('/{vehicle_id}', status_code=204)`
-- L440 `create_trip` `router.post('/{vehicle_id}/trips', status_code=201)`
-- L475 `retry_trip_spreadsheet` `router.post('/{vehicle_id}/trips/{trip_id}/sync-spreadsheet')`
-- L486 `remove_bookmark` `router.delete('/{vehicle_id}/trips/{trip_id}/bookmark', status_code=204)`
-- L498 `_geocode`
-- L517 `route_distance` `router.post('/route-distance')`
+- L85 `_address_label`
+- L94 `_matches_numbered_address`
+- L100 `VehicleCreate`
+- L110 `InsuranceUpdate`
+- L114 `TripCreate`
+- L125 `RoutePoint`
+- L130 `RouteRequest`
+- L137 `fuel_summary`
+- L151 `receipt_usage`
+- L186 `insurance_summary`
+- L203 `_read_catalog_cache`
+- L215 `_parse_catalog`
+- L222 `_write_catalog_cache`
+- L232 `_catalog`
+- L251 `vehicle_catalog` `router.get('/catalog')`
+- L271 `place_suggestions` `router.get('/place-suggestions')`
+- L343 `list_vehicles` `router.get('')`
+- L377 `create_vehicle` `router.post('', status_code=201)`
+- L393 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
+- L408 `set_default_vehicle` `router.patch('/{vehicle_id}/default')`
+- L423 `delete_vehicle` `router.delete('/{vehicle_id}', status_code=204)`
+- L441 `create_trip` `router.post('/{vehicle_id}/trips', status_code=201)`
+- L476 `retry_trip_spreadsheet` `router.post('/{vehicle_id}/trips/{trip_id}/sync-spreadsheet')`
+- L487 `remove_bookmark` `router.delete('/{vehicle_id}/trips/{trip_id}/bookmark', status_code=204)`
+- L499 `_geocode`
+- L518 `route_distance` `router.post('/route-distance')`
 
 ## `app/routers/vending.py`
 

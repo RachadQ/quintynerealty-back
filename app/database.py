@@ -79,6 +79,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     ])
     await db.audit_logs.create_index([("created_at", DESCENDING)])
     await remove_login_history(db)
+    await db.onedrive_callbacks.create_index("expires_at", expireAfterSeconds=0)
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
     await db.receipts.create_indexes([
         IndexModel([("outbox_cleanup", ASCENDING)], sparse=True),
