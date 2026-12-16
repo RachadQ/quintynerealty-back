@@ -41,19 +41,25 @@
 - L94 `_create_single_preview_job`
 - L135 `preview_receipt_ocr` `router.post('/preview', status_code=202)`
 - L165 `preview_receipt_ocr_batch` `router.post('/preview/batch', status_code=202)` `router.post('/preview-batch', status_code=202)`
-- L187 `list_receipt_preview_jobs` `router.get('/preview-jobs')`
-- L213 `get_receipt_preview_job` `router.get('/preview/{job_id}')`
-- L235 `get_receipt_preview_file` `router.get('/preview/{job_id}/file')`
-- L253 `_validate`
-- L262 `_safe_filename`
-- L268 `upload_receipt` `router.post('', status_code=201)`
-- L378 `upload_receipt_from_preview` `router.post('/from-preview/{job_id}', status_code=201)`
-- L434 `list_receipts` `router.get('')`
-- L454 `_resolve_local_file`
-- L471 `download_receipt_file` `router.get('/{receipt_id}/file')`
-- L522 `update_receipt` `router.patch('/{receipt_id}')`
-- L560 `delete_receipt` `router.delete('/{receipt_id}')`
-- L569 `receipt_summary` `router.get('/reports/summary')`
+- L186 `_preview_status`
+- L208 `run_receipt_preview` `router.post('/preview/{job_id}/process', status_code=204)`
+- L212 `DraftItem`
+- L219 `ReviewDraft`
+- L226 `draft_preview` `router.patch('/preview/{job_id}/review')`
+- L238 `draft_receipt` `router.patch('/{receipt_id}/review')`
+- L253 `list_receipt_preview_jobs` `router.get('/preview-jobs')`
+- L267 `get_receipt_preview_job` `router.get('/preview/{job_id}')`
+- L279 `get_receipt_preview_file` `router.get('/preview/{job_id}/file')`
+- L297 `_validate`
+- L306 `_safe_filename`
+- L312 `upload_receipt` `router.post('', status_code=201)`
+- L422 `upload_receipt_from_preview` `router.post('/from-preview/{job_id}', status_code=201)`
+- L478 `list_receipts` `router.get('')`
+- L504 `_resolve_local_file`
+- L521 `download_receipt_file` `router.get('/{receipt_id}/file')`
+- L572 `update_receipt` `router.patch('/{receipt_id}')`
+- L614 `delete_receipt` `router.delete('/{receipt_id}')`
+- L623 `receipt_summary` `router.get('/reports/summary')`
 
 ## `app/routers/vehicles.py`
 

@@ -128,7 +128,7 @@ async def _create_single_preview_job(
                 await bucket.delete(file_id)
         raise
     await enqueue_preview_job(job_id)
-    return {"job_id": str(job_id), "filename": filename, "status": "queued"}
+    return {"job_id": str(job_id), "filename": filename, "status": "queued", "created_at": now, "mime_type": mime_type}
 
 
 @router.post("/preview", status_code=202)
@@ -183,52 +183,96 @@ async def preview_receipt_ocr_batch(
     return {"jobs": created_jobs, "count": len(created_jobs)}
 
 
-@router.get("/preview-jobs")
-async def list_receipt_preview_jobs(actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+def _preview_status(job: dict) -> dict:
+    status = job["status"]
+    now = utcnow()
+    age = (now - job["created_at"].replace(tzinfo=timezone.utc)).total_seconds()
+    stale = status == "processing" and job["updated_at"].replace(tzinfo=timezone.utc) < now - timedelta(minutes=5)
+    item = {
+        "job_id": str(job["_id"]), "status": status, "stage": job.get("stage", status),
+        "attempt": job.get("attempt", 1), "elapsed_seconds": max(0, int(age)),
+        "filename": job["filename"], "documentType": job.get("document_type", "receipt"),
+        "mime_type": job["mime_type"], "created_at": job["created_at"],
+        "needs_processing": stale or status == "queued",
+    }
+    if job.get("review_draft"):
+        item["review_draft"] = job["review_draft"]
+    if status == "completed":
+        item["preview"] = job.get("result", {})
+    elif status == "failed":
+        item["error"] = job.get("error", "OCR preview failed")
+    return item
+
+
+@router.post("/preview/{job_id}/process", status_code=204)
+async def run_receipt_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    await process_preview_job_by_id(job_id, actor["_id"])
+
+
+class DraftItem(ReceiptItem):
+    model_config = {"allow_inf_nan": False}
+    # Incomplete inputs can be restored, but must pass ReceiptItem on confirmation.
+    description: str = Field(max_length=300)
+    amount: float | Literal[""] = Field(union_mode="left_to_right")
+
+
+class ReviewDraft(BaseModel):
+    model_config = {"allow_inf_nan": False}
+    items: list[DraftItem] = Field(min_length=1, max_length=300)
+    rate: float | Literal[""]
+
+
+@router.patch("/preview/{job_id}/review")
+async def draft_preview(job_id: UUID, draft: ReviewDraft, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    result = await get_database().ocr_preview_jobs.update_one({
+        "_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
+        "expires_at": {"$gt": utcnow()}, "status": {"$in": ["completed", "failed"]},
+    }, {"$set": {"review_draft": draft.model_dump()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Receipt preview unavailable or expired")
+    await write_audit("RECEIPT_REVIEW_DRAFT", actor["_id"], "receipt_preview", job_id)
+    return {"saved": True}
+
+
+@router.patch("/{receipt_id}/review")
+async def draft_receipt(receipt_id: UUID, draft: ReviewDraft, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     db = get_database()
+    receipt = await db.receipts.find_one({"_id": receipt_id, "deleted_at": None, "document_type": "receipt"},
+                                         {"items_updated_at": 1})
+    if not receipt:
+        raise HTTPException(404, "Receipt not found")
+    key = f"{actor['_id']}:{receipt_id}"
+    await db.receipt_review_drafts.update_one({"_id": key}, {"$set": {
+        "version": receipt.get("items_updated_at"), "review": draft.model_dump(),
+    }}, upsert=True)
+    await write_audit("RECEIPT_REVIEW_DRAFT", actor["_id"], "receipt", receipt_id)
+    return {"saved": True}
+
+
+@router.get("/preview-jobs")
+async def list_receipt_preview_jobs(ids: str | None = None, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
     query = {"document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()}}
-
-    # Process any queued jobs for this user so multi-image mobile batches update immediately
-    queued_jobs = [j["_id"] async for j in db.ocr_preview_jobs.find({**query, "status": "queued"})]
-    for q_id in queued_jobs:
-        await process_preview_job_by_id(q_id)
-
-    jobs = []
-    async for job in db.ocr_preview_jobs.find(query).sort("created_at", -1):
-        item = {
-            "job_id": str(job["_id"]), "status": job["status"],
-            "filename": job["filename"], "documentType": job.get("document_type", "receipt"),
-            "mime_type": job["mime_type"], "created_at": job["created_at"],
-        }
-        if job["status"] == "completed":
-            item["preview"] = job.get("result", {})
-        elif job["status"] == "failed":
-            item["error"] = job.get("error", "OCR preview failed")
-        jobs.append(item)
-    return jobs
-
+    if ids is not None:
+        try:
+            if len(ids) > 3700:
+                raise ValueError
+            query["_id"] = {"$in": [UUID(value) for value in ids.split(",")]}
+        except ValueError:
+            raise HTTPException(422, "Invalid preview IDs") from None
+    cursor = get_database().ocr_preview_jobs.find(query).sort("created_at", -1)
+    return [_preview_status(job) async for job in cursor]
 
 
 @router.get("/preview/{job_id}")
 async def get_receipt_preview_job(
     job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
-    db = get_database()
-    job = await db.ocr_preview_jobs.find_one({"_id": job_id, "document_type": "receipt", "created_by": actor["_id"]})
+    job = await get_database().ocr_preview_jobs.find_one({
+        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()},
+    })
     if not job:
         raise HTTPException(404, "Receipt preview job not found or expired")
-    if job["status"] == "queued":
-        processed = await process_preview_job_by_id(job_id)
-        if processed:
-            job = processed
-    response: dict = {"job_id": str(job_id), "status": job["status"],
-                      "filename": job["filename"], "mime_type": job["mime_type"],
-                      "documentType": job.get("document_type", "receipt")}
-    if job["status"] == "completed":
-        response["preview"] = job.get("result", {})
-    elif job["status"] == "failed":
-        response["error"] = job.get("error", "OCR preview failed")
-    return response
+    return _preview_status(job)
 
 
 @router.get("/preview/{job_id}/file")
@@ -392,7 +436,7 @@ async def upload_receipt_from_preview(
     _validate(category, document_type, transaction_type)
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
-        {"_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "status": {"$in": ["completed", "failed"]}},
+        {"_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()}, "status": {"$in": ["completed", "failed"]}},
         {"$set": {"status": "confirming", "updated_at": utcnow()}},
         return_document=ReturnDocument.BEFORE,
     )
@@ -432,7 +476,7 @@ async def upload_receipt_from_preview(
 
 @router.get("")
 async def list_receipts(year: int | None = None, category: str | None = None, document_type: str | None = None, business_activity: BusinessActivity | None = None,
-                        _: dict = Depends(require_permission("RECEIPTS_READ"))):
+                        actor: dict = Depends(require_permission("RECEIPTS_READ"))):
     query: dict = {"deleted_at": None, "document_type": "receipt"}
     if business_activity is not None:
         query.update(_activity_filter(business_activity))
@@ -447,8 +491,14 @@ async def list_receipts(year: int | None = None, category: str | None = None, do
     async for item in db.receipts.find(query).sort("incurred_at", -1):
         if item.get("currency") in ("CHF", None, ""):
             item["currency"] = "CAD"
-        items.append(serialize(item))
-    return items
+        items.append(item)
+    # Use the built-in _id index and only return the current user's drafts.
+    by_key = {f"{actor['_id']}:{item['_id']}": item for item in items}
+    async for draft in db.receipt_review_drafts.find({"_id": {"$in": list(by_key)}}):
+        item = by_key[draft["_id"]]
+        if draft["version"] == item.get("items_updated_at"):
+            item["review_draft"] = draft["review"]
+    return [serialize(item) for item in items]
 
 
 def _resolve_local_file(local_path: str | None) -> Path | None:
@@ -549,9 +599,13 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
         if changes.get("hst_amount") is not None:
             changes["hst_amount"] = round(changes["hst_amount"], 2)
     changes["updated_at"] = utcnow()
+    if "line_items" in changes:
+        changes["items_updated_at"] = changes["updated_at"]
     item = await get_database().receipts.find_one_and_update({"_id": receipt_id, "document_type": "receipt", "deleted_at": None}, {"$set": changes}, return_document=ReturnDocument.AFTER)
     if not item:
         raise HTTPException(404, "Receipt not found")
+    if "line_items" in changes:
+        await get_database().receipt_review_drafts.delete_one({"_id": f"{actor['_id']}:{receipt_id}"})
     await write_audit("RECEIPT_UPDATED", actor["_id"], "receipt", receipt_id, changes)
     return serialize(item)
 

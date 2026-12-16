@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from contextlib import suppress
 from datetime import timedelta
@@ -9,6 +10,7 @@ from uuid import UUID
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from pymongo import ReturnDocument
 
+from app.config import get_settings
 from app.database import get_database
 from app.models import utcnow
 from app.services.ocr import extract_document, suggested_fields, warm_ocr_engine
@@ -19,19 +21,18 @@ _worker_task: asyncio.Task[None] | None = None
 _wake_worker = asyncio.Event()
 
 
-async def process_preview_job_by_id(job_id: UUID) -> dict[str, Any] | None:
+async def process_preview_job_by_id(job_id: UUID, actor_id: UUID) -> None:
     """Claim and immediately process a specific queued job."""
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
-        {"_id": job_id, "status": "queued"},
-        {"$set": {"status": "processing", "started_at": utcnow(), "updated_at": utcnow()}},
+        {"_id": job_id, "created_by": actor_id, "document_type": "receipt", "expires_at": {"$gt": utcnow()},
+         "$or": [{"status": "queued"}, {"status": "processing", "updated_at": {"$lt": utcnow() - timedelta(minutes=5)}}]},
+        {"$set": {"status": "processing", "stage": "loading", "attempt": 1, "started_at": utcnow(), "updated_at": utcnow()}},
         return_document=ReturnDocument.AFTER,
     )
     if job:
         logger.info("[JOB-STEP] Direct claim for queued job %s in active request context", job_id)
         await _process_job(job)
-        return await db.ocr_preview_jobs.find_one({"_id": job_id})
-    return None
 
 
 async def enqueue_preview_job(job_id: UUID) -> None:
@@ -58,8 +59,8 @@ async def cleanup_expired_preview_jobs() -> int:
 
 async def _claim_job() -> dict[str, Any] | None:
     job = await get_database().ocr_preview_jobs.find_one_and_update(
-        {"status": "queued"},
-        {"$set": {"status": "processing", "started_at": utcnow(), "updated_at": utcnow()}},
+        {"status": "queued", "expires_at": {"$gt": utcnow()}},
+        {"$set": {"status": "processing", "stage": "loading", "attempt": 1, "started_at": utcnow(), "updated_at": utcnow()}},
         sort=[("created_at", 1)],
         return_document=ReturnDocument.AFTER,
     )
@@ -73,18 +74,23 @@ async def _process_job(job: dict[str, Any]) -> None:
     logger.info("[JOB-STEP] Beginning process_job for %s (mime=%s)", job_id, job.get("mime_type"))
     db = get_database()
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
-    # Keep the temporary upload after OCR so the user can refresh, reopen the
-    # preview, and confirm without uploading the receipt a second time.
-    delete_upload = False
+    claim = {"_id": job["_id"], "status": "processing", "started_at": job["started_at"]}
+
+    async def stage(name, attempt=1):
+        await db.ocr_preview_jobs.update_one(claim, {"$set": {
+            "stage": name, "attempt": attempt, "updated_at": utcnow(),
+        }})
+
     try:
         logger.info("[JOB-STEP] Downloading file from GridFS (file_id=%s)", job.get("gridfs_file_id"))
         stream = await bucket.open_download_stream(job["gridfs_file_id"])
         content = await stream.read()
         logger.info("[JOB-STEP] Downloaded %d bytes from GridFS for job %s", len(content), job_id)
         if job["mime_type"].startswith("image/"):
+            await stage("ocr")
             logger.info("[JOB-STEP] Launching extract_document in background thread for job %s", job_id)
             try:
-                extraction = await asyncio.to_thread(extract_document, content)
+                extraction = await asyncio.wait_for(asyncio.to_thread(extract_document, content), timeout=150)
             except Exception:
                 extraction = {"text": "", "engine": "unavailable", "confidence": None}
             text = str(extraction["text"])
@@ -113,42 +119,40 @@ async def _process_job(job: dict[str, Any]) -> None:
                 "ocr_confidence": None,
                 "message": "OCR preview currently supports receipt images; PDF files can still be stored.",
             }
-        result.update(await extract_items(content, job["mime_type"], result["ocr_text"], result.get("suggested_amount")))
+        if get_settings().gemini_api_key:
+            await stage("items")
+        result.update(await extract_items(content, job["mime_type"], result["ocr_text"],
+                                          result.get("suggested_amount"), on_retry=lambda n: stage("items", n)))
         result["hst_rate_bps"] = printed_hst_rate(result["ocr_text"])
         await db.ocr_preview_jobs.update_one(
-            {"_id": job["_id"], "status": "processing"},
-            {"$set": {"status": "completed", "result": result, "completed_at": utcnow(),
-                      "updated_at": utcnow(), "expires_at": utcnow() + timedelta(hours=1)}},
+            claim,
+            {"$set": {"status": "completed", "stage": "ready", "result": result, "completed_at": utcnow(),
+                      "updated_at": utcnow()}},
         )
         logger.info("[JOB-STEP] Job %s successfully marked as completed in MongoDB", job_id)
     except asyncio.CancelledError:
         logger.warning("[JOB-STEP] Job %s was cancelled, resetting to queued status", job_id)
         await db.ocr_preview_jobs.update_one(
-            {"_id": job["_id"], "status": "processing"},
-            {"$set": {"status": "queued", "updated_at": utcnow()}, "$unset": {"started_at": ""}},
+            claim,
+            {"$set": {"status": "queued", "stage": "queued", "updated_at": utcnow()}, "$unset": {"started_at": ""}},
         )
         raise
-    except Exception:
-        logger.exception("[JOB-STEP] Receipt OCR preview job %s failed with exception", job_id, extra={"job_id": job_id})
+    except Exception as exc:
+        logger.warning("Receipt preview %s failed (%s)", job_id, type(exc).__name__)
         await db.ocr_preview_jobs.update_one(
-            {"_id": job["_id"]},
-            {"$set": {"status": "failed", "error": "OCR could not read this file. Try a clearer photo.",
-                      "completed_at": utcnow(), "updated_at": utcnow(),
-                      "expires_at": utcnow() + timedelta(hours=1)}},
+            claim,
+            {"$set": {"status": "failed", "stage": "failed", "error": "OCR could not read this file. Try a clearer photo.",
+                      "completed_at": utcnow(), "updated_at": utcnow()}},
         )
-
-    finally:
-        if delete_upload:
-            with suppress(Exception):
-                await bucket.delete(job["gridfs_file_id"])
 
 
 async def _worker() -> None:
-    # Recover only stale claims so another live API worker is never interrupted.
-    await get_database().ocr_preview_jobs.update_many(
-        {"status": "processing", "started_at": {"$lt": utcnow() - timedelta(minutes=30)}},
-        {"$set": {"status": "queued", "updated_at": utcnow()}, "$unset": {"started_at": ""}},
-    )
+    if os.environ.get("VERCEL") == "1":
+        # Process serverless jobs in a dedicated request so status reads never
+        # wait on OCR and a frozen background worker cannot hold a claim.
+        while True:
+            await cleanup_expired_preview_jobs()
+            await asyncio.sleep(60)
     await cleanup_expired_preview_jobs()
     try:
         await asyncio.to_thread(warm_ocr_engine)
@@ -159,11 +163,11 @@ async def _worker() -> None:
         if time.monotonic() - last_cleanup >= 60:
             await cleanup_expired_preview_jobs()
             last_cleanup = time.monotonic()
+        _wake_worker.clear()
         job = await _claim_job()
         if job:
             await _process_job(job)
             continue
-        _wake_worker.clear()
         try:
             await asyncio.wait_for(_wake_worker.wait(), timeout=5)
         except TimeoutError:

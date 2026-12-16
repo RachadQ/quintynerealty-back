@@ -68,24 +68,25 @@
 
 ## `app/services/receipt_items.py`
 
-- L14 `ReceiptItem`
-- L25 `parse_items`
-- L34 `selected_total`
-- L38 `business_totals`
-- L55 `printed_hst_rate`
-- L60 `local_items`
-- L76 `extract_items`
+- L15 `ReceiptItem`
+- L27 `parse_items`
+- L36 `selected_total`
+- L40 `business_totals`
+- L59 `printed_hst_rate`
+- L64 `local_items`
+- L80 `extract_items`
+- L97 `_extract_with_models`
 
 ## `app/services/receipt_jobs.py`
 
-- L22 `process_preview_job_by_id`
-- L37 `enqueue_preview_job`
-- L41 `cleanup_expired_preview_jobs`
-- L59 `_claim_job`
-- L71 `_process_job`
-- L146 `_worker`
-- L173 `start_preview_worker`
-- L179 `stop_preview_worker`
+- L24 `process_preview_job_by_id`
+- L38 `enqueue_preview_job`
+- L42 `cleanup_expired_preview_jobs`
+- L60 `_claim_job`
+- L72 `_process_job`
+- L149 `_worker`
+- L177 `start_preview_worker`
+- L183 `stop_preview_worker`
 
 ## `app/services/receipt_sync.py`
 
