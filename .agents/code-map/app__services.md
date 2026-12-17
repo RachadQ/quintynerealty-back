@@ -84,7 +84,9 @@ business_totals accepts optional manual business HST.
 - L36 `selected_total`
 - L40 `business_totals`
 - L59 `printed_hst_rate`
-- L64 `local_items`
+- `_column_items` pairs grouped product IDs, names, codes and prices when the subtotal matches.
+- `local_items` excludes payment rows and receipt footers.
+- `recover_preview_items` repairs older local fallback previews on read.
 - L80 `extract_items`
 - L97 `_extract_with_models`
 

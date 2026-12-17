@@ -11,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field, TypeAdapter
 
 from app.config import get_settings
+from app.services.ocr import hst_breakdown
 
 
 class ReceiptItem(BaseModel):
@@ -166,26 +167,104 @@ def printed_hst_rate(text: str) -> int | None:
     return int(Decimal(match[1].replace(',', '.')) * 100) if match else None
 
 
-def local_items(text: str) -> list[dict]:
+_PAYMENT = re.compile(
+    r'\b(?:total|subtotal|tax|hst|gst|pst|qst|cash|change|debit|credit|visa|mastercard|'
+    r'balance|tender|payment|amount due|amount paid|card type|card number)\b|'
+    r'^\s*(?:CADS?|USDS?|CDN)\s*[$:]*\s*$', re.I
+)
+_SUBTOTAL = re.compile(r'\bsub[\s-]*total\b[\s:$]*(\d{1,6}[.,]\d{2})\b', re.I)
+_SKU = re.compile(r'\d{8,14}')
+_PRICE = re.compile(r'\$?\s*(-?\d{1,6}[.,]\d{2})')
+
+
+def _local_row(description: str, value: str) -> dict:
+    amount = float(value.replace(',', '.'))
+    if re.search(r'\b(discount|coupon|promo)\b', description, re.I):
+        amount = -abs(amount)
+    taxable = not re.search(r'\b(tip|gratuity|exempt|non[- ]?taxable)\b', description, re.I)
+    return {'description': description[:300], 'amount': amount, 'included': True, 'taxable': taxable}
+
+
+def _column_items(lines: list[str], subtotal: Decimal) -> list[dict]:
+    """OCR can emit N product IDs, N descriptions, N tax codes, then N prices."""
     result = []
-    for line in text.splitlines():
-        if re.search(r'\b(total|subtotal|tax|hst|gst|pst|qst|cash|change|debit|credit|visa|mastercard|balance|tender|payment)\b', line, re.I):
+    i = 0
+    while i < len(lines):
+        if not _SKU.fullmatch(lines[i]):
+            i += 1
             continue
-        match = re.match(r'^\s*(.*?[a-zA-Z].*?)\s+\$?(-?\d+[.,]\d{2})\s*[A-Z]?\s*$', line)
-        if match:
-            description = match[1].strip()[:300]
-            amount = float(match[2].replace(',', '.'))
-            if re.search(r'\b(discount|coupon|promo)\b', description, re.I):
-                amount = -abs(amount)
-            taxable = not re.search(r'\b(tip|gratuity|exempt|non[- ]?taxable)\b', description, re.I)
-            result.append({'description': description, 'amount': amount, 'included': True, 'taxable': taxable})
+        start = i
+        while i < len(lines) and _SKU.fullmatch(lines[i]):
+            i += 1
+        count = i - start
+        if count + len(result) > 300:
+            return []
+        names = lines[i:i + count]
+        if len(names) != count or any(not re.search(r'[A-Za-z]', name) or _PAYMENT.search(name) for name in names):
+            continue
+        pos = i + count
+        if pos < len(lines) and not _PRICE.fullmatch(lines[pos]):
+            codes = lines[pos:pos + count]
+            if not all(re.fullmatch(r'[A-Z.]{1,6}', code) for code in codes):
+                continue
+            pos += count
+        prices = [_PRICE.fullmatch(value) for value in lines[pos:pos + count]]
+        if len(prices) != count or not all(prices):
+            continue
+        result.extend(_local_row(name, price[1]) for name, price in zip(names, prices))
+        i = pos + count
+    # Never pair a partial set of columns with an unrelated group of prices.
+    return result if result and Decimal(str(selected_total(result))) == subtotal else []
+
+
+def local_items(text: str) -> list[dict]:
+    subtotal = _SUBTOTAL.search(text)
+    body = text[:subtotal.start()] if subtotal else text
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if subtotal:
+        columns = _column_items(lines, Decimal(subtotal[1].replace(',', '.')))
+        if columns:
+            return columns
+    result = []
+    for line in lines:
+        if re.match(r'^(?:grand\s+total|total|amount paid|payment|tender)\b', line, re.I):
+            break
+        match = re.match(r'^(.*?[a-zA-Z].*?)\s+\$?(-?\d+[.,]\d{2})\s*[A-Z]?\s*$', line)
+        if match and not _PAYMENT.search(match[1].strip()):
+            result.append(_local_row(match[1].strip(), match[2]))
     return result[:300]
+
+
+def recover_preview_items(preview: dict) -> None:
+    """Repair old fallback results on read without modifying stored review drafts."""
+    rows = preview.get('line_items') or []
+    if preview.get('item_extraction_model') != 'local':
+        return
+    if rows and not any(_PAYMENT.search(row['description']) for row in rows):
+        return
+    recovered = local_items(preview.get('ocr_text') or '')
+    preview['line_items'] = recovered
+    preview['item_review_message'] = (
+        'Recovered purchase lines from the scan. Check the items before confirming.' if recovered else
+        'No reliable purchase lines found. Check the receipt total and HST or add items manually.'
+    )
 
 
 async def extract_items(content: bytes, mime: str, text: str, total: float | None, *, on_retry=None) -> dict:
     settings = get_settings()
-    fallback = {'line_items': local_items(text), 'item_extraction_model': 'local',
+    local = local_items(text)
+    fallback = {'line_items': local, 'item_extraction_model': 'local',
                 'item_review_message': 'Review every item and add missing items. Local extraction may miss lines.'}
+    subtotal = _SUBTOTAL.search(text)
+    if local and subtotal and Decimal(str(selected_total(local))) == Decimal(subtotal[1].replace(',', '.')):
+        fallback['item_review_message'] = 'Scanned items match the printed subtotal. Review the purchases and tax codes.'
+        check = hst_breakdown(text)
+        if check and check.get('verified'):
+            matched = match_hst_items(local, check, text)
+            if check.get('match_source') == 'codes':
+                # Complete, reconciled OCR should not depend on an external model.
+                fallback['line_items'] = matched
+                return fallback
     if not settings.gemini_api_key:
         return fallback
     try:
@@ -234,8 +313,8 @@ async def _extract_with_models(content, mime, text, total, settings, fallback, o
                 for item in items:
                     item['included'] = True
                     item['removed'] = False
-                if not items:
-                    raise ValueError('No items')
+                if not items or any(_PAYMENT.fullmatch(row['description'].strip()) for row in items):
+                    raise ValueError('Missing purchases or payment line in items')
                 # A second model is tried when item arithmetic does not reconcile.
                 paid = Decimal(str(parsed['total']))
                 tax = Decimal(str(parsed['tax']))
@@ -250,7 +329,10 @@ async def _extract_with_models(content, mime, text, total, settings, fallback, o
                         'item_tax_marks': [m if m in ('hst', 'exempt', 'blank') else 'unknown' for m in marks],
                         'suggested_amount': float(paid), 'receipt_tax_amount': float(tax),
                         'item_review_message': 'Item totals reconcile with the receipt. Review descriptions and select business purchases.'}
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, ArithmeticError):
+            except httpx.HTTPError:
                 _cooldowns[model] = time.monotonic() + 60
+            except (ValueError, KeyError, IndexError, TypeError, ArithmeticError):
+                # One receipt failing validation should not disable the model for other uploads.
+                continue
     fallback['item_review_message'] = 'AI extraction unavailable or totals did not reconcile. Check all items against the original.'
     return fallback

@@ -26,7 +26,7 @@ from app.security import get_current_user, require_permission, user_permissions
 from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
-from app.services.receipt_items import ReceiptItem, business_totals, match_hst_items, parse_items, selected_total
+from app.services.receipt_items import ReceiptItem, business_totals, match_hst_items, parse_items, recover_preview_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -201,6 +201,7 @@ def _preview_status(job: dict) -> dict:
         item["review_draft"] = job["review_draft"]
     if status == "completed":
         preview = dict(job.get("result", {}))
+        recover_preview_items(preview)
         marks = preview.pop("item_tax_marks", None)
         check = hst_breakdown(preview.get("ocr_text") or "")
         if check:
