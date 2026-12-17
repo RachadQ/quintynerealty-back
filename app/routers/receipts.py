@@ -25,7 +25,7 @@ from app.models import serialize, utcnow
 from app.security import require_permission
 from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_sync
-from app.services.ocr import extract_text, suggested_total, suggested_vendor, suggested_hst
+from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
 from app.services.receipt_items import ReceiptItem, business_totals, parse_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
 
@@ -202,7 +202,12 @@ def _preview_status(job: dict) -> dict:
     if job.get("review_draft"):
         item["review_draft"] = job["review_draft"]
     if status == "completed":
-        item["preview"] = job.get("result", {})
+        preview = dict(job.get("result", {}))
+        check = hst_breakdown(preview.get("ocr_text") or "")
+        if check:
+            preview["hst_check"] = check
+            preview["suggested_hst_amount"] = check.get("tax")
+        item["preview"] = preview
     elif status == "failed":
         item["error"] = job.get("error", "OCR preview failed")
     return item

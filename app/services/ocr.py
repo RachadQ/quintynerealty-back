@@ -4,6 +4,7 @@ import re
 import sys
 import time
 from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
 from tempfile import gettempdir
@@ -225,7 +226,7 @@ def suggested_total(text: str) -> float | None:
     )
     for index, line in enumerate(lines):
         match = label.search(line)
-        if not match or re.search(r"\b(subtotal|sous[- ]total)\b", line, re.IGNORECASE):
+        if not match or re.search(r"\b(sub[\s-]*total|sous[- ]total)\b", line, re.IGNORECASE):
             continue
         # Start at the label so prices earlier on a flattened line cannot win.
         nearby = " ".join([line[match.start():], *lines[index + 1:index + 3]])
@@ -236,8 +237,53 @@ def suggested_total(text: str) -> float | None:
     return None
 
 
+# OCR sometimes reads @ as 0 and the percent sign as 8.
+_HST_BASE = re.compile(
+    r'(?<![\d.-])\$?(\d{1,6}[.,]\d{2})\s*(?:@|at\b|0\s+)\s*'
+    r'(\d{0,2}[.,]\d{1,3}|\d{1,2})\s*(?:%|8\b)', re.I
+)
+
+
+def hst_breakdown(text: str) -> dict | None:
+    """Check a printed HST base against the subtotal, tax and payable total."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    subtotal = re.search(r'\bsub[\s-]*total\b[\s:$]*(\d{1,6}[.,]\d{2})\b', text, re.I)
+    rows = []
+    for i, line in enumerate(lines):
+        label = re.search(r'\bh\.?s\.?t\b|harmonized sales tax', line, re.I)
+        if not label:
+            continue
+        block = ' '.join([line[label.end():], *lines[i + 1:i + 4]])
+        block = re.split(r'\b(?:h\.?s\.?t|gst|pst|total|subtotal)\b', block, 1, flags=re.I)[0]
+        for match in _HST_BASE.finditer(block):
+            base, rate = (Decimal(v.replace(',', '.')) for v in match.groups())
+            printed = re.match(r'[\s=$:]+(\d{1,6}[.,]\d{2})\b', block[match.end():])
+            tax = Decimal(printed[1].replace(',', '.')) if printed else None
+            rows.append((base, rate, tax))
+    if not rows:
+        return None
+    sub = Decimal(subtotal[1].replace(',', '.')) if subtotal else None
+    total = suggested_total(text)
+    result = {'subtotal': float(sub) if sub is not None else None, 'verified': False,
+              'rows': [{'base': float(b), 'rate': float(r)} for b, r, _ in rows]}
+    if sub is None or total is None or sum(b for b, _, _ in rows) > sub:
+        return result
+    tax_sum = Decimal(0)
+    for base, rate, printed in rows:
+        calculated = (base * rate / 100).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+        if printed is not None and printed != calculated:
+            return result
+        tax_sum += calculated
+    if sub + tax_sum == Decimal(str(total)):
+        result.update(verified=True, tax=float(tax_sum), total=total)
+    return result
+
+
 def suggested_hst(text: str) -> float | None:
-    """Read explicitly labelled HST amounts; never infer tax from a rate/total."""
+    """Never treat a printed base as the tax charge."""
+    breakdown = hst_breakdown(text)
+    if breakdown:
+        return breakdown.get("tax")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     label = re.compile(r"\b(?:h\.?s\.?t\.?|harmonized\s+sales\s+tax)\b", re.I)
     values = []

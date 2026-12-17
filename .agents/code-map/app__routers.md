@@ -35,6 +35,8 @@
 
 ## `app/routers/receipts.py`
 
+Preview responses include hst_check when the printed HST base is detected.
+
 Itemized uploads, drafts and edits support hst_override.
 
 - L49 `_normalize_upload_mime`

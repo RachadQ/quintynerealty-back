@@ -10,6 +10,8 @@
 
 ## `app/services/ocr.py`
 
+hst_breakdown checks printed HST bases and rates against the subtotal and total.
+
 - L24 `_get_rapid_engine`
 - L47 `_extract_with_rapid`
 - L70 `_paddle_payload`
