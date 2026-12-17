@@ -92,7 +92,7 @@ business_totals accepts optional manual business HST.
 - L39 `enqueue_preview_job`
 - L43 `read_preview`
 - L58 `purge_preview`
-- L80 `cleanup_expired_preview_jobs`
+- L80 `retry_preview_cleanup`
 - L98 `_claim_job`
 - L110 `_process_job`
 - L192 `_worker`

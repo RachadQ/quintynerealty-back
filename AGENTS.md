@@ -34,7 +34,7 @@ This FastAPI application serves the Quintyne Realty inc React client. It uses Mo
 ## Receipt, OCR, and Drive behavior
 
 - `POST /receipts/preview` queues OCR and stores the upload temporarily in MongoDB GridFS so previews survive a browser refresh.
-- Temporary GridFS bytes must be deleted after confirmation or expiration; abandoned preview data may live for at most one hour.
+- Keep receipt previews and their GridFS bytes until explicit confirmation or deletion. Clean up preview bytes after either action.
 - Preview job lists, status, and files are exposed only to the user who created them.
 - `POST /receipts` is the explicit confirmation step and may accept corrected OCR text from the client.
 - PaddleOCR PP-OCRv5 mobile detection/recognition is the primary free local OCR implementation, with RapidOCR as its fallback. Do not reintroduce document-layout models for ordinary receipts.

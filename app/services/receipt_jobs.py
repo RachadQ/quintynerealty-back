@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from gridfs.errors import NoFile
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 from pymongo import ReturnDocument
 
@@ -26,7 +27,7 @@ async def process_preview_job_by_id(job_id: UUID, actor_id: UUID) -> None:
     """Claim and immediately process a specific queued job."""
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
-        {"_id": job_id, "created_by": actor_id, "document_type": "receipt", "expires_at": {"$gt": utcnow()},
+        {"_id": job_id, "created_by": actor_id, "document_type": "receipt",
          "$or": [{"status": "queued"}, {"status": "processing", "updated_at": {"$lt": utcnow() - timedelta(minutes=5)}}]},
         {"$set": {"status": "processing", "stage": "loading", "attempt": 1, "started_at": utcnow(), "updated_at": utcnow()}},
         return_document=ReturnDocument.AFTER,
@@ -51,7 +52,6 @@ async def read_preview(job, bucket):
             raise
     if job.get("temporary"):
         return await onedrive.preview_bytes(job["temporary"])
-    from gridfs.errors import NoFile
     raise NoFile("Temporary receipt unavailable")
 
 
@@ -61,8 +61,13 @@ async def purge_preview(job):
     key = job["_id"]
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     if job.get("gridfs_file_id") is not None:
-        with suppress(Exception):
+        try:
             await bucket.delete(job["gridfs_file_id"])
+        except NoFile:
+            pass
+        except Exception as exc:
+            logger.warning("Preview cleanup deferred (%s)", type(exc).__name__)
+            return False
     if job.get("temporary") and not await db.receipts.find_one({"_id": key}, {"_id": 1}):
         try:
             await asyncio.wait_for(onedrive.remove_preview(job["temporary"]), 20)
@@ -77,19 +82,16 @@ async def purge_preview(job):
     return True
 
 
-async def cleanup_expired_preview_jobs() -> int:
+async def retry_preview_cleanup() -> int:
+    """Only retry explicit deletions. Older previews may still have expiry timestamps."""
     db = get_database()
     now = utcnow()
-    bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
-    async for stored_file in bucket.find({"metadata.expires_at": {"$lte": now}}):
-        with suppress(Exception):
-            await bucket.delete(stored_file._id)
+    due = {"status": "discarding", "expires_at": {"$lte": now}}
     count = 0
-    async for job in db.ocr_preview_jobs.find({"expires_at": {"$lte": now}}):
+    async for job in db.ocr_preview_jobs.find(due, {"_id": 1}):
         claim = await db.ocr_preview_jobs.find_one_and_update(
-            {"_id": job["_id"], "expires_at": {"$lte": now},
-             "$or": [{"status": {"$ne": "confirming"}}, {"updated_at": {"$lt": now - timedelta(minutes=5)}}]},
-            {"$set": {"status": "discarding", "expires_at": now + timedelta(minutes=1)}})
+            {"_id": job["_id"], **due},
+            {"$set": {"expires_at": now + timedelta(minutes=1)}})
         if claim:
             count += int(await purge_preview(claim))
     return count
@@ -97,7 +99,7 @@ async def cleanup_expired_preview_jobs() -> int:
 
 async def _claim_job() -> dict[str, Any] | None:
     job = await get_database().ocr_preview_jobs.find_one_and_update(
-        {"status": "queued", "expires_at": {"$gt": utcnow()}},
+        {"status": "queued"},
         {"$set": {"status": "processing", "stage": "loading", "attempt": 1, "started_at": utcnow(), "updated_at": utcnow()}},
         sort=[("created_at", 1)],
         return_document=ReturnDocument.AFTER,
@@ -194,9 +196,9 @@ async def _worker() -> None:
         # Process serverless jobs in a dedicated request so status reads never
         # wait on OCR and a frozen background worker cannot hold a claim.
         while True:
-            await cleanup_expired_preview_jobs()
+            await retry_preview_cleanup()
             await asyncio.sleep(60)
-    await cleanup_expired_preview_jobs()
+    await retry_preview_cleanup()
     try:
         await asyncio.to_thread(warm_ocr_engine)
     except Exception:
@@ -204,7 +206,7 @@ async def _worker() -> None:
     last_cleanup = time.monotonic()
     while True:
         if time.monotonic() - last_cleanup >= 60:
-            await cleanup_expired_preview_jobs()
+            await retry_preview_cleanup()
             last_cleanup = time.monotonic()
         _wake_worker.clear()
         job = await _claim_job()

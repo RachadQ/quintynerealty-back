@@ -112,18 +112,16 @@ async def _create_single_preview_job(
     job_id = uuid4()
     filename = _safe_filename(file.filename or "upload")
     now = utcnow()
-    expires_at = now + timedelta(hours=1)
     file_id = None
     try:
         file_id = await bucket.upload_from_stream(
-            filename, content, metadata={"job_id": str(job_id), "mime_type": mime_type, "expires_at": expires_at},
+            filename, content, metadata={"job_id": str(job_id), "mime_type": mime_type},
         )
         await db.ocr_preview_jobs.insert_one({
             "_id": job_id, "status": "queued", "gridfs_file_id": file_id,
             "filename": filename, "mime_type": mime_type, "size_bytes": len(content),
             "document_type": document_type,
             "created_by": actor_id, "created_at": now, "updated_at": now,
-            "expires_at": expires_at,
         })
     except Exception:
         if file_id is not None:
@@ -236,10 +234,10 @@ class ReviewDraft(BaseModel):
 async def draft_preview(job_id: UUID, draft: ReviewDraft, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
     result = await get_database().ocr_preview_jobs.update_one({
         "_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
-        "expires_at": {"$gt": utcnow()}, "status": {"$in": ["completed", "failed"]},
+        "status": {"$in": ["completed", "failed"]},
     }, {"$set": {"review_draft": draft.model_dump()}})
     if not result.matched_count:
-        raise HTTPException(404, "Receipt preview unavailable or expired")
+        raise HTTPException(404, "Receipt preview unavailable")
     await write_audit("RECEIPT_REVIEW_DRAFT", actor["_id"], "receipt_preview", job_id)
     return {"saved": True}
 
@@ -261,7 +259,7 @@ async def draft_receipt(receipt_id: UUID, draft: ReviewDraft, actor: dict = Depe
 
 @router.get("/preview-jobs")
 async def list_receipt_preview_jobs(ids: str | None = None, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
-    query = {"document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()}}
+    query = {"document_type": "receipt", "created_by": actor["_id"], "status": {"$ne": "discarding"}}
     if ids is not None:
         try:
             if len(ids) > 3700:
@@ -278,7 +276,7 @@ async def discard_preview(job_id: UUID, actor: dict = Depends(require_permission
     job = await get_database().ocr_preview_jobs.find_one_and_update(
         {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
          "status": {"$in": ["completed", "failed", "queued"]}},
-        {"$set": {"status": "discarding", "expires_at": utcnow()}})
+        {"$set": {"status": "discarding", "expires_at": utcnow() + timedelta(minutes=1)}})
     if not job:
         raise HTTPException(409, "Preview is busy or no longer available. Refresh and try again.")
     removed = await purge_preview(job)
@@ -291,10 +289,10 @@ async def get_receipt_preview_job(
     job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
     job = await get_database().ocr_preview_jobs.find_one({
-        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()},
+        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "status": {"$ne": "discarding"},
     })
     if not job:
-        raise HTTPException(404, "Receipt preview job not found or expired")
+        raise HTTPException(404, "Receipt preview job not found")
     return _preview_status(job)
 
 
@@ -321,10 +319,10 @@ async def get_receipt_preview_file(
 ):
     db = get_database()
     job = await db.ocr_preview_jobs.find_one({
-        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()},
+        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "status": {"$ne": "discarding"},
     })
     if not job:
-        raise HTTPException(404, "Receipt preview job not found or expired")
+        raise HTTPException(404, "Receipt preview job not found")
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     try:
         content = await read_preview(job, bucket)
@@ -525,12 +523,12 @@ async def upload_receipt_from_preview(
     _validate(category, document_type, transaction_type)
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
-        {"_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()}, "status": {"$in": ["completed", "failed"]}},
+        {"_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "status": {"$in": ["completed", "failed"]}},
         {"$set": {"status": "confirming", "updated_at": utcnow()}},
         return_document=ReturnDocument.BEFORE,
     )
     if not job:
-        raise HTTPException(409, "Receipt preview is not ready, expired, or already being confirmed")
+        raise HTTPException(409, "Receipt preview is not ready or is already being confirmed")
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     try:
         content = await read_preview(job, bucket)
@@ -557,9 +555,14 @@ async def upload_receipt_from_preview(
             {"$set": {"status": job["status"], "updated_at": utcnow()}},
         )
         raise
-    with suppress(Exception):
-        await bucket.delete(job["gridfs_file_id"])
-    await db.ocr_preview_jobs.delete_one({"_id": job_id})
+    # Keep a cleanup record until the preview bytes are removed. The confirmed
+    # receipt now owns any staged OneDrive file.
+    await db.ocr_preview_jobs.update_one(
+        {"_id": job_id, "status": "confirming"},
+        {"$set": {"status": "discarding", "expires_at": utcnow() + timedelta(minutes=1)},
+         "$unset": {"temporary": ""}},
+    )
+    await purge_preview({"_id": job_id, "gridfs_file_id": job["gridfs_file_id"]})
     return saved
 
 

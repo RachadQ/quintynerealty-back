@@ -141,7 +141,7 @@ use a fresh environment when measuring the smaller install.
 
 Receipt image uploads use lightweight PaddleOCR PP-OCRv5 mobile text detection and recognition locally, with RapidOCR as an automatic fallback; no paid OCR service is required. Optional orientation, document-layout, table, formula, seal, and page-unwarping models are not loaded. Documents can be categorized as gas, restaurant/client, maintenance, job expense, or other, and assigned a business activity. The reporting endpoint returns weekly, monthly, yearly, category, and profit/loss totals.
 
-OCR previews run as durable background jobs. `POST /receipts/preview` returns a job ID immediately, and `GET /receipts/preview/{job_id}` returns `queued`, `processing`, `completed`, or `failed`. The client starts pending jobs with a separate authenticated `POST /receipts/preview/{job_id}/process` request. This keeps the serverless function active during extraction. Local servers also have a worker. The app polls `GET /receipts/preview-jobs?ids=...` for the user's active previews and displays the stage, elapsed time and model attempt. `GEMINI_TIMEOUT_SECONDS` limits all item extraction attempts combined. If the limit is reached, check the local OCR results manually. Temporary uploads remain in MongoDB GridFS so work survives a browser refresh; they are deleted after confirmation or automatically after one hour.
+OCR previews run as durable background jobs. `POST /receipts/preview` returns a job ID immediately, and `GET /receipts/preview/{job_id}` returns `queued`, `processing`, `completed`, or `failed`. The client starts pending jobs with a separate authenticated `POST /receipts/preview/{job_id}/process` request. This keeps the serverless function active during extraction. Local servers also have a worker. The app polls `GET /receipts/preview-jobs?ids=...` for the user's active previews and displays the stage, elapsed time and model attempt. `GEMINI_TIMEOUT_SECONDS` limits all item extraction attempts combined. If the limit is reached, check the local OCR results manually. Pending uploads remain in MongoDB GridFS until confirmation or explicit deletion, including across sign-outs and browser refreshes.
 
 Without Drive configuration, files are stored under `uploads/Receipts/<year>/<category>` . To use Google Drive:
 
@@ -273,9 +273,9 @@ This does not control Google sign-in logs, hosting logs, backups, or browser his
 
 When connected, extraction stages the original in `Quintyne Realty/Temporary Receipts`.
 People with access to that OneDrive folder may see unfinished uploads. GridFS keeps
-a private fallback during the one-hour review period. Closing the editor preserves
-the draft. Removing a line item changes only the totals. Discard clears the preview
-and schedules cleanup if OneDrive is offline. Expiry cleanup runs while the backend
+a private fallback until confirmation or deletion. Closing the editor preserves
+the draft. Removing a line item changes only the totals. Delete clears the preview
+and schedules cleanup if OneDrive is offline. Cleanup retries run while the backend
 is running, so on serverless hosts physical deletion can wait until the next invocation.
 Confirmation saves a durable receipt and moves the staged file into its dated folder.
 A disconnected upload can still be reviewed and confirmed through the existing queue.
