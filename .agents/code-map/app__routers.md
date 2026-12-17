@@ -50,7 +50,8 @@ Itemized uploads, drafts and edits support hst_override.
 - L137 `preview_receipt_ocr` `router.post('/preview', status_code=202)`
 - L167 `preview_receipt_ocr_batch` `router.post('/preview/batch', status_code=202)` `router.post('/preview-batch', status_code=202)`
 - L188 `_preview_status`
-- L211 `run_receipt_preview` `router.post('/preview/{job_id}/process', status_code=204)`
+- `reextract_preview` POST /preview/{job_id}/re-extract queues an owned completed or failed preview.
+- `run_receipt_preview` `router.post('/preview/{job_id}/process', status_code=204)`
 - L215 `DraftItem`
 - L222 `ReviewDraft`
 - L229 `draft_preview` `router.patch('/preview/{job_id}/review')`

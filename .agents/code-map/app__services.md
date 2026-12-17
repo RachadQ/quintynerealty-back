@@ -98,7 +98,7 @@ business_totals accepts optional manual business HST.
 - L58 `purge_preview`
 - L80 `retry_preview_cleanup`
 - L98 `_claim_job`
-- L110 `_process_job`
+- `_process_job` keeps the previous result and draft when re-extraction fails.
 - L192 `_worker`
 - L220 `start_preview_worker`
 - L226 `stop_preview_worker`

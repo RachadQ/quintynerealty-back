@@ -197,7 +197,9 @@ def _preview_status(job: dict) -> dict:
         "needs_processing": stale or status == "queued",
     }
     item["staged"] = bool(job.get("temporary", {}).get("file_id"))
-    if job.get("review_draft"):
+    if job.get("retry_error"):
+        item["retry_error"] = job["retry_error"]
+    if job.get("review_draft") and not job.get("reextracting"):
         item["review_draft"] = job["review_draft"]
     if status == "completed":
         preview = dict(job.get("result", {}))
@@ -214,6 +216,24 @@ def _preview_status(job: dict) -> dict:
     elif status == "failed":
         item["error"] = job.get("error", "OCR preview failed")
     return item
+
+
+@router.post("/preview/{job_id}/re-extract", status_code=202)
+async def reextract_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    # Leave the previous result and draft intact until a replacement is ready.
+    job = await get_database().ocr_preview_jobs.find_one_and_update(
+        {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
+         "status": {"$in": ["completed", "failed"]}},
+        {"$set": {"status": "queued", "stage": "queued", "reextracting": True,
+                  "attempt": 1, "updated_at": utcnow()},
+         "$unset": {"error": "", "retry_error": "", "started_at": "", "completed_at": ""}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not job:
+        raise HTTPException(409, "This receipt is already processing or no longer available.")
+    await enqueue_preview_job(job_id)
+    await write_audit("RECEIPT_PREVIEW_REEXTRACT", actor["_id"], "receipt_preview", job_id)
+    return _preview_status(job)
 
 
 @router.post("/preview/{job_id}/process", status_code=204)

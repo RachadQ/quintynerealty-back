@@ -169,11 +169,16 @@ async def _process_job(job: dict[str, Any]) -> None:
         result.update(await extract_items(content, job["mime_type"], result["ocr_text"],
                                           result.get("suggested_amount"), on_retry=lambda n: stage("items", n)))
         result["hst_rate_bps"] = printed_hst_rate(result["ocr_text"])
-        await db.ocr_preview_jobs.update_one(
-            claim,
-            {"$set": {"status": "completed", "stage": "ready", "result": result, "completed_at": utcnow(),
-                      "updated_at": utcnow()}},
-        )
+        update = {"$set": {"status": "completed", "stage": "ready", "result": result,
+                           "completed_at": utcnow(), "updated_at": utcnow()}}
+        if job.get("reextracting"):
+            previous = job.get("result") or {}
+            has_items = bool(result.get("line_items"))
+            if not has_items and (not result["ocr_text"].strip() or previous.get("line_items")
+                                  or job.get("review_draft", {}).get("items")):
+                raise ValueError("No usable replacement extraction")
+            update["$unset"] = {"review_draft": "", "reextracting": "", "retry_error": "", "error": ""}
+        await db.ocr_preview_jobs.update_one(claim, update)
         logger.info("[JOB-STEP] Job %s successfully marked as completed in MongoDB", job_id)
     except asyncio.CancelledError:
         logger.warning("[JOB-STEP] Job %s was cancelled, resetting to queued status", job_id)
@@ -184,10 +189,14 @@ async def _process_job(job: dict[str, Any]) -> None:
         raise
     except Exception as exc:
         logger.warning("Receipt preview %s failed (%s)", job_id, type(exc).__name__)
+        failure = {"status": "failed", "stage": "failed", "error": "OCR could not read this file. Try a clearer photo."}
+        if job.get("reextracting") and job.get("result") is not None:
+            failure = {"status": "completed", "stage": "ready",
+                       "retry_error": "Re-extraction failed. Your previous review is still available."}
         await db.ocr_preview_jobs.update_one(
             claim,
-            {"$set": {"status": "failed", "stage": "failed", "error": "OCR could not read this file. Try a clearer photo.",
-                      "completed_at": utcnow(), "updated_at": utcnow()}},
+            {"$set": {**failure, "completed_at": utcnow(), "updated_at": utcnow()},
+             "$unset": {"reextracting": ""}},
         )
 
 
