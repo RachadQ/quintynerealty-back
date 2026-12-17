@@ -82,6 +82,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await db.onedrive_callbacks.create_index("expires_at", expireAfterSeconds=0)
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
     await db.receipts.create_indexes([
+        IndexModel([("deleted_at", ASCENDING), ("document_type", ASCENDING), ("updated_at", DESCENDING)]),
         IndexModel([("outbox_cleanup", ASCENDING)], sparse=True),
         IndexModel([("onedrive_pending", ASCENDING), ("deleted_at", ASCENDING), ("sync_after", ASCENDING)]),
         IndexModel([("deleted_at", ASCENDING), ("incurred_at", DESCENDING)]),

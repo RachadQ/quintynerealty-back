@@ -11,6 +11,8 @@
 
 ## `app/database.py`
 
+The receipt activity index covers deleted_at, document_type and updated_at.
+
 - L14 `DatabaseUnavailableError`
 - L18 `connect_database`
 - L45 `close_database`

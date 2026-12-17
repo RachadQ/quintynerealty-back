@@ -22,7 +22,7 @@ from app.audit import write_audit
 from app.config import get_settings
 from app.database import get_database
 from app.models import serialize, utcnow
-from app.security import require_permission
+from app.security import get_current_user, require_permission, user_permissions
 from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
@@ -260,6 +260,28 @@ async def draft_receipt(receipt_id: UUID, draft: ReviewDraft, actor: dict = Depe
     }}, upsert=True)
     await write_audit("RECEIPT_REVIEW_DRAFT", actor["_id"], "receipt", receipt_id)
     return {"saved": True}
+
+
+@router.get("/activity")
+async def receipt_activity(actor: dict = Depends(get_current_user)):
+    """Discover changes across devices without repeatedly sending receipt contents."""
+    permissions = await user_permissions(actor)
+    if not permissions.intersection({"*", "RECEIPTS_READ"}):
+        raise HTTPException(403, "Insufficient permission")
+    db = get_database()
+    query = {"deleted_at": None, "document_type": "receipt"}
+    count, latest = await asyncio.gather(
+        db.receipts.count_documents(query),
+        db.receipts.find_one(query, {"updated_at": 1}, sort=[("updated_at", -1)]),
+    )
+    previews = {}
+    if permissions.intersection({"*", "RECEIPTS_CREATE"}):
+        cursor = db.ocr_preview_jobs.find(
+            {"created_by": actor["_id"], "document_type": "receipt", "status": {"$ne": "discarding"}},
+            {"status": 1},
+        )
+        previews = {str(job["_id"]): job["status"] async for job in cursor}
+    return {"count": count, "latest": latest.get("updated_at") if latest else None, "previews": previews}
 
 
 @router.get("/preview-jobs")
