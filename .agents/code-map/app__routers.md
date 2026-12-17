@@ -54,7 +54,7 @@ Itemized uploads, drafts and edits support hst_override.
 - L229 `draft_preview` `router.patch('/preview/{job_id}/review')`
 - L241 `draft_receipt` `router.patch('/{receipt_id}/review')`
 - L256 `list_receipt_preview_jobs` `router.get('/preview-jobs')`
-- L270 `discard_preview` `router.delete('/preview/{job_id}')`
+- L270 `discard_preview` `router.delete('/preview/{job_id}')` returns success for absent previews and 409 for busy ones.
 - L283 `get_receipt_preview_job` `router.get('/preview/{job_id}')`
 - L294 `_preview_jpeg`
 - L312 `get_receipt_preview_file` `router.get('/preview/{job_id}/file')`

@@ -278,12 +278,18 @@ async def list_receipt_preview_jobs(ids: str | None = None, actor: dict = Depend
 
 @router.delete("/preview/{job_id}")
 async def discard_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
-    job = await get_database().ocr_preview_jobs.find_one_and_update(
-        {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
-         "status": {"$in": ["completed", "failed", "queued"]}},
+    jobs = get_database().ocr_preview_jobs
+    owner = {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt"}
+    job = await jobs.find_one_and_update(
+        {**owner, "status": {"$in": ["completed", "failed", "queued"]}},
         {"$set": {"status": "discarding", "expires_at": utcnow() + timedelta(minutes=1)}})
     if not job:
-        raise HTTPException(409, "Preview is busy or no longer available. Refresh and try again.")
+        # A stale tab or a retry after a lost response may reference a removed job.
+        # Keep the same owner filter so another user's preview stays private.
+        current = await jobs.find_one(owner, {"status": 1})
+        if current is None or current["status"] == "discarding":
+            return {"already_absent": True, "cleanup_pending": current is not None}
+        raise HTTPException(409, "This receipt is being processed or confirmed. Try again when it finishes.")
     removed = await purge_preview(job)
     await write_audit("RECEIPT_PREVIEW_DISCARDED", actor["_id"], "receipt_preview", job_id)
     return {"cleanup_pending": not removed}
