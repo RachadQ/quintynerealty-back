@@ -75,6 +75,8 @@ hst_breakdown checks printed HST bases and rates against the subtotal and total.
 
 ## `app/services/receipt_items.py`
 
+match_hst_items checks for a unique combination of exempt items using verified amounts and receipt tax markers.
+
 business_totals accepts optional manual business HST.
 
 - L15 `ReceiptItem`

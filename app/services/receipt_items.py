@@ -4,6 +4,7 @@ import base64
 import json
 import re
 import time
+from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
@@ -61,6 +62,86 @@ def business_totals(items: list[dict], rate_bps: int, hst_override: float | None
     return (subtotal + tax) / 100, tax / 100
 
 
+def match_hst_items(items: list[dict], check: dict, text: str) -> list[dict]:
+    """Resolve only a unique allocation of the verified non-HST amount."""
+    if not check.get('verified') or not items or len(items) > 300:
+        return items
+
+    def cents(value):
+        return round(Decimal(str(value)) * 100)
+
+    rates = {row['rate'] for row in check['rows'] if row['rate'] > 0}
+    if len(rates) != 1:
+        return items
+    subtotal = cents(check['subtotal'])
+    target = subtotal - sum(cents(row['base']) for row in check['rows'] if row['rate'] > 0)
+    if target <= 0:
+        return items
+    check.update(exempt_amount=target / 100, item_match='unresolved')
+    prices = [cents(row['amount']) for row in items]
+    # A discount may apply to a particular line or the entire basket.
+    if sum(prices) != subtotal or min(prices) <= 0 or target > 500_000:
+        return items
+
+    # An H suffix is evidence only when the store defines it and the price
+    # identifies a single line. Never treat a missing OCR marker as proof.
+    marked = set()
+    marked_indices = set()
+    if re.search(r'\bH\s*=\s*HST\b', text, re.I):
+        purchases = re.split(r'\bsub[\s-]*total\b', text, 1, flags=re.I)[0]
+        marked = {cents(v.replace(',', '.')) for v in re.findall(
+            r'(?<![\d.,-])(\d{1,6}[.,]\d{2})[ \t]*H[ \t]*$', purchases, re.I | re.M)}
+        # Some scans read the code and price columns separately. A leading
+        # H in the extra column (HMRJ vs MRJ) marks HST. Check every price
+        # in order and reconcile the complete column before using it.
+        codes = [line.strip().upper().replace('.', '') for line in purchases.splitlines()]
+        codes = [code for code in codes if re.fullmatch(r'H?[A-Z]RJ', code)]
+        amounts = [cents(v.replace(',', '.')) for v in re.findall(
+            r'^[ \t]*\$?(\d{1,6}[.,]\d{2})[ \t]*$', purchases, re.M)]
+        if len(codes) == len(items) and amounts == prices:
+            indices = {i for i, code in enumerate(codes) if len(code) == 4}
+            if sum(prices[i] for i in indices) == subtotal - target:
+                marked_indices = indices
+    counts = Counter(prices)
+    exempt = set()
+    candidates = []
+    for i, (row, price) in enumerate(zip(items, prices)):
+        explicit = re.search(r'\b(?:tip|gratuity|exempt|non[- ]?taxable)\b', row['description'], re.I)
+        if i in marked_indices or (price in marked and counts[price] == 1):
+            if explicit:
+                return items
+        elif explicit:
+            exempt.add(i)
+            target -= price
+        else:
+            candidates.append(i)
+    if target < 0:
+        return items
+
+    # Bit n indicates that a subset of the first k items sums to n cents.
+    # During reconstruction, two possible paths mean different item identities.
+    reachable = [1]
+    mask = (1 << (target + 1)) - 1
+    for i in candidates:
+        previous = reachable[-1]
+        price = prices[i]
+        reachable.append(previous if price > target else (previous | (previous << price)) & mask)
+    if not (reachable[-1] >> target) & 1:
+        return items
+    for i, before in zip(reversed(candidates), reversed(reachable[:-1])):
+        price = prices[i]
+        take = price <= target and (before >> (target - price)) & 1
+        if take and (before >> target) & 1:
+            check['item_match'] = 'ambiguous'
+            return items
+        if take:
+            exempt.add(i)
+            target -= price
+    check['item_match'] = 'unique'
+    check['exempt_indices'] = sorted(exempt)
+    return [dict(row, taxable=i not in exempt) for i, row in enumerate(items)]
+
+
 def printed_hst_rate(text: str) -> int | None:
     match = re.search(r'\bh\.?s\.?t\.?[ \t:@(]*(\d{1,2}(?:[.,]\d{1,2})?)\s*%', text, re.I)
     return int(Decimal(match[1].replace(',', '.')) * 100) if match else None
@@ -106,6 +187,7 @@ async def _extract_with_models(content, mime, text, total, settings, fallback, o
               'Return JSON with items (description, amount: signed LINE total before tax, taxable: boolean, '
               'false for exempt lines and tips, true if unclear), total (final paid amount), '
               'tax (all receipt taxes combined, 0 if none). Include discounts as negative items. '
+              'Use the printed tax-code legend to identify taxable lines. Do not guess based on product names. '
               'Do not include subtotal, tax, payment or change as items. Do not invent unreadable items. '
               'Use null for unknown totals. OCR reference:\n' + text[:30000])
     async with httpx.AsyncClient(timeout=settings.gemini_timeout_seconds) as client:

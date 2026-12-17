@@ -26,7 +26,7 @@ from app.security import require_permission
 from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
-from app.services.receipt_items import ReceiptItem, business_totals, parse_items, selected_total
+from app.services.receipt_items import ReceiptItem, business_totals, match_hst_items, parse_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
@@ -203,6 +203,9 @@ def _preview_status(job: dict) -> dict:
         preview = dict(job.get("result", {}))
         check = hst_breakdown(preview.get("ocr_text") or "")
         if check:
+            preview["line_items"] = match_hst_items(
+                preview.get("line_items") or [], check, preview.get("ocr_text") or ""
+            )
             preview["hst_check"] = check
             preview["suggested_hst_amount"] = check.get("tax")
         item["preview"] = preview
@@ -227,6 +230,7 @@ class ReviewDraft(BaseModel):
     model_config = {"allow_inf_nan": False}
     items: list[DraftItem] = Field(min_length=1, max_length=300)
     rate: float | Literal[""]
+    use_rate: bool = False
     hst_override: float | Literal[""] | None = None
 
 
