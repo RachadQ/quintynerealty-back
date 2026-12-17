@@ -11,6 +11,8 @@
 
 ## `app/database.py`
 
+ensure_categories adds missing built-in receipt categories on startup.
+
 The receipt activity index covers deleted_at, document_type and updated_at.
 
 - L14 `DatabaseUnavailableError`

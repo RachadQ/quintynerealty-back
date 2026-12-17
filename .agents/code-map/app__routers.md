@@ -35,6 +35,10 @@
 
 ## `app/routers/receipts.py`
 
+GET and POST /receipts/categories list and create categories for users with RECEIPTS_CREATE.
+
+Direct uploads and preview confirmation require business_activity.
+
 GET /receipts/activity returns saved receipt count, latest update and owner-scoped preview statuses.
 
 Preview responses recover misread payment lines from saved OCR and identify code, price or AI matches and flag unresolved ties. Review drafts preserve use_rate.

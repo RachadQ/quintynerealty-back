@@ -271,6 +271,8 @@ This does not control Google sign-in logs, hosting logs, backups, or browser his
 
 ### Unfinished receipt uploads
 
+Select **+ Add category** in the upload form to create a shared choice. The category is saved immediately, even if you cancel the receipt. GET and POST `/receipts/categories` require `RECEIPTS_CREATE`. New receipts require an explicit business type.
+
 When connected, extraction stages the original in `Quintyne Realty/Temporary Receipts`.
 People with access to that OneDrive folder may see unfinished uploads. GridFS keeps
 a private fallback until confirmation or deletion. Closing the editor preserves

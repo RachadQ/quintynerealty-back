@@ -6,6 +6,7 @@ from pymongo import ASCENDING, DESCENDING, IndexModel
 from pymongo.errors import OperationFailure
 
 from app.config import get_settings
+from app.services.receipt_categories import ensure_categories
 
 _client: AsyncIOMotorClient[Any] | None = None
 _database: AsyncIOMotorDatabase[Any] | None = None
@@ -81,6 +82,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await remove_login_history(db)
     await db.onedrive_callbacks.create_index("expires_at", expireAfterSeconds=0)
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
+    await ensure_categories(db)
     await db.receipts.create_indexes([
         IndexModel([("deleted_at", ASCENDING), ("document_type", ASCENDING), ("updated_at", DESCENDING)]),
         IndexModel([("outbox_cleanup", ASCENDING)], sparse=True),

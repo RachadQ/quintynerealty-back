@@ -73,6 +73,10 @@ hst_breakdown checks printed HST bases and rates against the subtotal and total.
 
 - L25 `render_quote_pdf`
 
+## `app/services/receipt_categories.py`
+
+Seeds built-in categories, validates storage keys and creates shared categories in MongoDB.
+
 ## `app/services/receipt_items.py`
 
 match_hst_items checks for a unique combination of exempt items using verified amounts and receipt tax markers. AI marks can resolve ties only when consistent with printed codes and totals.

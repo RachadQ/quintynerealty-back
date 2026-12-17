@@ -41,7 +41,7 @@ This FastAPI application serves the Quintyne Realty inc React client. It uses Mo
 - Google Drive storage uses a service account and creates `Receipts/<year>/<category>` or `RFI/<year>/<category>` below the configured root folder.
 - Preserve local filesystem fallback when Drive is not configured.
 - Never overwrite an existing Drive file based only on its display name.
-- Receipt categories are `gas`, `client_meals`, `maintenance`, `job_expense`, and `other`.
+- Keep the built-in receipt categories and support shared categories from MongoDB receipt_categories.
 - Work links use `link_type`, `link_id`, and `link_label` until first-class job, quote, and estimate collections exist.
 - RFIs must be excluded from every financial aggregate.
 - Financial reports must distinguish income, expenses, and net profit/loss and support weekly, monthly, and yearly views.

@@ -24,7 +24,7 @@ from app.database import get_database
 from app.models import serialize, utcnow
 from app.security import get_current_user, require_permission, user_permissions
 from app.services.drive import DriveStorage
-from app.services import onedrive, receipt_sync
+from app.services import onedrive, receipt_categories, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
 from app.services.receipt_items import ReceiptItem, business_totals, match_hst_items, parse_items, recover_preview_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
@@ -43,7 +43,6 @@ MIME_ALIASES = {
     "image/heic": "image/heic",
     "image/heif": "image/heif",
 }
-CATEGORIES = {"gas", "client_meals", "maintenance", "job_expense", "other"}
 
 
 def _normalize_upload_mime(content_type: str | None, filename: str | None, content: bytes) -> str:
@@ -395,9 +394,25 @@ async def get_receipt_preview_file(
     })
 
 
-def _validate(category: str, document_type: str, transaction_type: str) -> None:
-    if category not in CATEGORIES:
-        raise HTTPException(422, f"Category must be one of: {', '.join(sorted(CATEGORIES))}")
+class CategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+@router.get("/categories")
+async def list_categories(actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    labels = await receipt_categories.labels(get_database())
+    return [{"id": key, "label": label} for key, label in labels.items()]
+
+
+@router.post("/categories", status_code=201)
+async def add_category(payload: CategoryCreate, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    category = await receipt_categories.create_category(get_database(), payload.name, actor["_id"])
+    await write_audit("RECEIPT_CATEGORY_CREATED", actor["_id"], "receipt_category", category["id"])
+    return category
+
+
+async def _validate(category: str, document_type: str, transaction_type: str) -> None:
+    await receipt_categories.validate_category(get_database(), category)
     if document_type != "receipt":
         raise HTTPException(422, "Document type must be receipt")
     if transaction_type not in {"expense", "income"}:
@@ -426,7 +441,8 @@ def _receipt_filename(vendor: str | None, category: str, incurred_at: date, mime
         extension = Path(original).suffix.lower()
     ascii_name = unicodedata.normalize("NFKD", vendor or "").encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-zA-Z0-9-]+", "-", ascii_name)[:80].strip("-") or "Receipt"
-    return f"{name}_{codes[category]}_{incurred_at.isoformat()}{extension}"
+    code = codes.get(category) or _safe_filename(category).upper()[:40]
+    return f"{name}_{code}_{incurred_at.isoformat()}{extension}"
 
 
 class PreviewUpload(UploadFile):
@@ -444,14 +460,14 @@ async def upload_receipt(
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_override: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_reviewed: bool = Form(False),
-    business_activity: BusinessActivity = Form("other"),
+    business_activity: BusinessActivity = Form(...),
     line_items: str | None = Form(None),
     hst_rate_bps: int | None = Form(None, ge=0, le=10000),
     receipt_total: float | None = Form(None, ge=0, allow_inf_nan=False),
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
-    _validate(category, document_type, transaction_type)
+    await _validate(category, document_type, transaction_type)
     if vehicle_id is not None:
         if document_type != "receipt" or category != "gas":
             raise HTTPException(422, "A vehicle can only be assigned to a gas receipt")
@@ -567,14 +583,14 @@ async def upload_receipt_from_preview(
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_override: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_reviewed: bool = Form(False),
-    business_activity: BusinessActivity = Form("other"),
+    business_activity: BusinessActivity = Form(...),
     line_items: str | None = Form(None),
     hst_rate_bps: int | None = Form(None, ge=0, le=10000),
     receipt_total: float | None = Form(None, ge=0, allow_inf_nan=False),
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
-    _validate(category, document_type, transaction_type)
+    await _validate(category, document_type, transaction_type)
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
         {"_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "status": {"$in": ["completed", "failed"]}},
@@ -634,10 +650,12 @@ async def list_receipts(year: int | None = None, category: str | None = None, do
         raise HTTPException(422, "Document type must be receipt")
     db = get_database()
     items = []
+    labels = await receipt_categories.labels(db)
     async for item in db.receipts.find(query).sort("incurred_at", -1):
         if item.get("currency") in ("CHF", None, ""):
             item["currency"] = "CAD"
         item.pop("temporary", None)
+        item["category_label"] = labels.get(item.get("category"))
         item["business_subtotal"] = _business_subtotal(item.get("amount"), item.get("hst_amount"))
         items.append(item)
     # Use the built-in _id index and only return the current user's drafts.
@@ -733,8 +751,8 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-    if "category" in changes and changes["category"] not in CATEGORIES:
-        raise HTTPException(422, "Invalid category")
+    if "category" in changes:
+        await receipt_categories.validate_category(get_database(), changes["category"])
     if "transaction_type" in changes and changes["transaction_type"] not in {"expense", "income"}:
         raise HTTPException(422, "Invalid transaction type")
     if isinstance(changes.get("incurred_at"), date):
@@ -793,7 +811,8 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
     hst_paid = hst_collected = Decimal("0")
     hst_missing = hst_non_cad = 0
     income = expenses = 0.0
-    categories = {name: 0.0 for name in sorted(CATEGORIES)}
+    labels = await receipt_categories.labels(get_database())
+    categories = {name: 0.0 for name in sorted(labels)}
     month_totals = {value: {"income": 0.0, "expenses": 0.0} for value in range(1, 13)}
     week_totals: dict[int, dict[str, float]] = {}
     year_totals: dict[int, dict[str, float]] = {}
@@ -837,5 +856,5 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
             "income": round(income, 2), "expenses": round(expenses, 2),
             "hst_paid": float(round(hst_paid, 2)), "hst_collected": float(round(hst_collected, 2)),
             "hst_missing_receipts": hst_missing, "hst_non_cad_receipts": hst_non_cad,
-            "profit_loss": round(income - expenses, 2), "categories": categories,
+            "profit_loss": round(income - expenses, 2), "categories": categories, "category_labels": labels,
             "months": months if year != "all" else [], "weeks": weeks if year != "all" else [], "years": years}
