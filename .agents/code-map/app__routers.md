@@ -113,6 +113,8 @@ Itemized uploads, drafts and edits support hst_override.
 
 ## `app/routers/vending.py`
 
+ProductInput and the /vending-machines/products endpoints manage pricing assumptions shared across machines or assigned to one.
+
 - L17 `MachineInput`
 - L33 `list_machines` `router.get('')`
 - L39 `lookup_address` `router.get('/locations')`
