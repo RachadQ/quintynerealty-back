@@ -201,10 +201,11 @@ def _preview_status(job: dict) -> dict:
         item["review_draft"] = job["review_draft"]
     if status == "completed":
         preview = dict(job.get("result", {}))
+        marks = preview.pop("item_tax_marks", None)
         check = hst_breakdown(preview.get("ocr_text") or "")
         if check:
             preview["line_items"] = match_hst_items(
-                preview.get("line_items") or [], check, preview.get("ocr_text") or ""
+                preview.get("line_items") or [], check, preview.get("ocr_text") or "", marks
             )
             preview["hst_check"] = check
             preview["suggested_hst_amount"] = check.get("tax")

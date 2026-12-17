@@ -35,7 +35,7 @@
 
 ## `app/routers/receipts.py`
 
-Preview responses flag ambiguous item matches. Review drafts preserve use_rate.
+Preview responses identify code, price or AI matches and flag unresolved ties. Review drafts preserve use_rate.
 
 Pending receipts remain available until confirmed or deleted. Preview responses include hst_check when the printed HST base is detected.
 
