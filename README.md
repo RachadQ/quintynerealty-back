@@ -234,6 +234,12 @@ Review every line before confirmation. Uncheck personal items; add missing tax
 and discounts as separate lines. Adjust tax to the business portion and enter
 only business HST. The backend sums included lines using decimal arithmetic.
 Excluded lines, original receipt total and original document remain available.
+
+The business total (`amount`) includes recorded business HST (`hst_amount`).
+Reports use `business_subtotal` (total minus recorded HST) for expenses, income,
+categories and profit/loss. HST paid and collected have separate totals. Older
+receipts use the same calculation. If HST is missing, the recorded amount is
+used until the tax is entered and the report flags the missing expense HST.
 Reconciliation checks arithmetic and cannot guarantee correct reading.
 
 
@@ -262,3 +268,14 @@ audit events, login_activity_logs records, and those two user timestamps are
 removed. Business audit events remain. Authentication, cookie/CSRF protections,
 permissions, expiring tokens, and logout token revocation remain enforced.
 This does not control Google sign-in logs, hosting logs, backups, or browser history.
+
+### Unfinished receipt uploads
+
+When connected, extraction stages the original in `Quintyne Realty/Temporary Receipts`.
+People with access to that OneDrive folder may see unfinished uploads. GridFS keeps
+a private fallback during the one-hour review period. Closing the editor preserves
+the draft. Removing a line item changes only the totals. Discard clears the preview
+and schedules cleanup if OneDrive is offline. Expiry cleanup runs while the backend
+is running, so on serverless hosts physical deletion can wait until the next invocation.
+Confirmation saves a durable receipt and moves the staged file into its dated folder.
+A disconnected upload can still be reviewed and confirmed through the existing queue.

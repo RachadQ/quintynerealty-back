@@ -27,10 +27,10 @@ async def read_file(receipt_id):
     return await stream.read()
 
 
-async def send(receipt_id, content, filename, mime, date, category):
+async def send(receipt_id, content, filename, mime, date, category, *, named=True, temporary=None):
     folders = [str(date.year), "Business Expenses" if category == "job_expense" else category.replace("_", " ").title(),
                date.strftime("%m - %B")]
-    return await asyncio.wait_for(onedrive.upload(content, filename, mime, folders, receipt_id=receipt_id), 75)
+    return await asyncio.wait_for(onedrive.upload(content, filename, mime, folders, receipt_id=receipt_id, named=named, temporary=temporary), 75)
 
 
 async def release_copy(receipts, key):
@@ -45,7 +45,7 @@ async def release_copy(receipts, key):
     await receipts.update_one({"_id": key, "outbox_cleanup": True}, {"$unset": {"outbox_cleanup": ""}})
 
 
-async def drain():
+async def drain(only_id=None):
     receipts = get_database().receipts
     cleanup = {"outbox_cleanup": True, "storage_provider": "onedrive", "onedrive_pending": False}
     async for row in receipts.find(cleanup, {"_id": 1}).limit(20):
@@ -54,13 +54,13 @@ async def drain():
         return 0
     completed = 0
     deadline = time.monotonic() + 150
-    for _ in range(10):
+    for _ in range(1 if only_id else 10):
         if time.monotonic() >= deadline:
             break
         now = utcnow()
         lease = uuid4()
         item = await receipts.find_one_and_update(
-            {**pending, "sync_after": {"$lte": now}},
+            {**pending, **({"_id": only_id} if only_id else {}), "sync_after": {"$lte": now}},
             {"$set": {"sync_lease": lease, "sync_after": now + timedelta(minutes=3)}},
             sort=[("sync_after", 1)], return_document=ReturnDocument.AFTER)
         if not item:
@@ -71,7 +71,8 @@ async def drain():
             content = await read_file(key)
             if not content or len(content) != item["size_bytes"]:
                 raise ValueError("Incomplete queued receipt")
-            result = await send(key, content, item["filename"], item["mime_type"], item["incurred_at"], item["category"])
+            result = await send(key, content, item["filename"], item["mime_type"], item["incurred_at"], item["category"],
+                                named=item.get("named_receipt", False), temporary=item.get("temporary"))
         except Exception as exc:
             logger.warning("Receipt sync deferred (%s)", type(exc).__name__)
             await receipts.update_one(claim, {"$set": {"sync_after": utcnow() + timedelta(minutes=2),
@@ -79,7 +80,7 @@ async def drain():
             break
         update = await receipts.update_one(claim, {
             "$set": {**result, "storage_provider": "onedrive", "onedrive_pending": False, "outbox_cleanup": True, "updated_at": utcnow()},
-            "$unset": {"sync_after": "", "sync_lease": "", "sync_failed": "",
+            "$unset": {"sync_after": "", "sync_lease": "", "sync_failed": "", "named_receipt": "", "temporary": "",
                        **({} if "web_url" in result else {"web_url": ""})}})
         if update.modified_count:
             completed += 1

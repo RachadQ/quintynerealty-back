@@ -37,8 +37,8 @@ def selected_total(items: list[dict]) -> float:
     return float(sum((Decimal(str(i['amount'])) for i in items if i['included'] and not i.get('removed')), Decimal(0)).quantize(Decimal('.01'), rounding=ROUND_HALF_UP))
 
 
-def business_totals(items: list[dict], rate_bps: int) -> tuple[float, float]:
-    """Apply the reviewed percentage once to the net taxable subtotal."""
+def business_totals(items: list[dict], rate_bps: int, hst_override: float | None = None) -> tuple[float, float]:
+    """Use the entered business HST when supplied, otherwise tax the selected taxable items."""
     subtotal = taxable = 0
     for item in items:
         if item.get('removed'):
@@ -53,6 +53,11 @@ def business_totals(items: list[dict], rate_bps: int) -> tuple[float, float]:
     if subtotal < 0:
         raise ValueError('Selected business subtotal cannot be negative')
     tax = (max(0, taxable) * rate_bps + 5000) // 10000
+    if hst_override is not None:
+        override = Decimal(str(hst_override)) * 100
+        if not override.is_finite() or override < 0 or override != int(override):
+            raise ValueError('Enter non-negative business HST with at most two decimal places')
+        tax = int(override)
     return (subtotal + tax) / 100, tax / 100
 
 

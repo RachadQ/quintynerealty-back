@@ -210,17 +210,107 @@ async def establish(tokens: dict, user_id) -> None:
     }}, upsert=True)
 
 
-async def upload(content: bytes, filename: str, mime_type: str, folders: list[str], *, receipt_id=None) -> dict:
+async def stage_preview(job, content):
+    """Record the temporary path before PUT so even a lost response can be cleaned up."""
+    token, connection = await access_token()
+    drive = connection['drive_id']
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+        parent = await ensure_folder(client, token, drive, connection['root_folder_id'], 'Temporary Receipts')
+        extension = {'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp',
+                     'image/heic': 'heic', 'image/heif': 'heif', 'application/pdf': 'pdf'}[job['mime_type']]
+        temp = {'drive_id': drive, 'parent': parent, 'name': f"{job['_id'].hex}.{extension}",
+                'digest': hashlib.sha256(content).hexdigest()}
+        jobs = get_database().ocr_preview_jobs
+        claim = {'_id': job['_id'], 'status': 'processing', 'started_at': job['started_at'],
+                 'expires_at': {'$gt': utcnow()}}
+        if not (await jobs.update_one(claim, {'$set': {'temporary': temp}})).matched_count:
+            return
+        response = await graph_request(client, token, 'PUT', _temp_path(temp) + ':/content',
+                                       content=content, headers={'Content-Type': job['mime_type']},
+                                       params={'@microsoft.graph.conflictBehavior': 'fail'})
+        if response.status_code in (200, 201) and response.json().get('size') == len(content):
+            item = response.json()
+            await jobs.update_one(claim, {'$set': {'temporary.file_id': item['id'],
+                                                  'temporary.etag': item.get('eTag')}})
+
+
+def _temp_path(temp):
+    return f"/drives/{quote(temp['drive_id'], safe='')}/items/{quote(temp['parent'], safe='')}:/{quote(temp['name'], safe='')}"
+
+
+async def _temporary_item(client, token, temp):
+    # Only operate on the app-created file still at its temporary path.
+    response = await graph_request(client, token, 'GET', _temp_path(temp))
+    if response.status_code == 404:
+        return None
+    item = response.json()
+    if (response.status_code != 200 or item.get('name') != temp['name'] or not item.get('eTag')
+            or item.get('parentReference', {}).get('id') != temp['parent']
+            or (temp.get('file_id') and item.get('id') != temp['file_id'])):
+        raise HTTPException(409, 'Temporary receipt changed')
+    if temp.get('etag') != item['eTag']:
+        data = await download(temp['drive_id'], item['id'])
+        if hashlib.sha256(data).hexdigest() != temp['digest']:
+            raise HTTPException(409, 'Temporary receipt changed')
+    return item
+
+
+async def remove_preview(temp):
+    token, connection = await access_token()
+    if temp['drive_id'] != connection['drive_id']:
+        raise HTTPException(409, 'Original OneDrive connection required')
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        item = await _temporary_item(client, token, temp)
+        if item:
+            path = f"/drives/{quote(temp['drive_id'], safe='')}/items/{quote(item['id'], safe='')}"
+            response = await graph_request(client, token, 'DELETE', path, headers={'If-Match': item['eTag']})
+            if response.status_code not in (204, 404):
+                raise HTTPException(502, 'Temporary receipt cleanup deferred')
+
+
+async def preview_bytes(temp):
+    token, connection = await access_token()
+    if temp['drive_id'] != connection['drive_id']:
+        raise HTTPException(409, 'Original OneDrive connection required')
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        item = await _temporary_item(client, token, temp)
+    if not item:
+        raise HTTPException(404, 'Temporary receipt unavailable')
+    data = await download(temp['drive_id'], item['id'])
+    if hashlib.sha256(data).hexdigest() != temp['digest']:
+        raise HTTPException(409, 'Temporary receipt changed')
+    return data
+
+
+async def upload(content: bytes, filename: str, mime_type: str, folders: list[str], *, receipt_id=None, named=False, temporary=None) -> dict:
     token, connection = await access_token()
     async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
         parent = connection['root_folder_id']
         for folder in folders:
             parent = await ensure_folder(client, token, connection['drive_id'], parent, folder)
-        unique_name = f'{(receipt_id or uuid4()).hex}-{filename}'
+        if named and receipt_id:
+            stem, extension = filename.rsplit('.', 1)
+            unique_name = f'{stem}_{receipt_id.hex[:12]}.{extension}'
+        else:
+            # Existing queued uploads must retry at their original path.
+            unique_name = f'{(receipt_id or uuid4()).hex}-{filename}'
         path = f'/drives/{quote(connection["drive_id"], safe="")}/items/{quote(parent, safe="")}:/{quote(unique_name, safe="") }:/content'
-        response = await graph_request(client, token, 'PUT', path, content=content,
-                                       params={'@microsoft.graph.conflictBehavior': 'fail'},
-                                       headers={'Content-Type': mime_type})
+        staged = None
+        if temporary:
+            if connection['drive_id'] != temporary['drive_id']:
+                raise HTTPException(409, 'Original OneDrive connection required')
+            staged = await _temporary_item(client, token, temporary)
+        if staged:
+            source = f"/drives/{quote(connection['drive_id'], safe='')}/items/{quote(staged['id'], safe='')}"
+            response = await graph_request(client, token, 'PATCH', source,
+                                           headers={'If-Match': staged['eTag']},
+                                           json={'name': unique_name, 'parentReference': {'id': parent}})
+            if response.status_code != 200 or response.json().get('id') != staged['id']:
+                raise HTTPException(409, 'Temporary receipt could not be moved')
+        else:
+            response = await graph_request(client, token, 'PUT', path, content=content,
+                                           params={'@microsoft.graph.conflictBehavior': 'fail'},
+                                           headers={'Content-Type': mime_type})
         if response.status_code == 409 and receipt_id:
             # A previous PUT may have succeeded before its response was lost.
             response = await graph_request(client, token, 'GET', path.removesuffix(':/content'))

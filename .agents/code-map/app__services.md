@@ -45,9 +45,14 @@
 - L169 `graph_request`
 - L179 `ensure_folder`
 - L194 `establish`
-- L213 `upload`
-- L243 `rename_file`
-- L260 `download`
+- L213 `stage_preview`
+- L237 `_temp_path`
+- L241 `_temporary_item`
+- L258 `remove_preview`
+- L271 `preview_bytes`
+- L285 `upload`
+- L333 `rename_file`
+- L350 `download`
 
 ## `app/services/product_lookup.py`
 
@@ -68,6 +73,8 @@
 
 ## `app/services/receipt_items.py`
 
+business_totals accepts optional manual business HST.
+
 - L15 `ReceiptItem`
 - L27 `parse_items`
 - L36 `selected_total`
@@ -79,14 +86,16 @@
 
 ## `app/services/receipt_jobs.py`
 
-- L24 `process_preview_job_by_id`
-- L38 `enqueue_preview_job`
-- L42 `cleanup_expired_preview_jobs`
-- L60 `_claim_job`
-- L72 `_process_job`
-- L149 `_worker`
-- L177 `start_preview_worker`
-- L183 `stop_preview_worker`
+- L25 `process_preview_job_by_id`
+- L39 `enqueue_preview_job`
+- L43 `read_preview`
+- L58 `purge_preview`
+- L80 `cleanup_expired_preview_jobs`
+- L98 `_claim_job`
+- L110 `_process_job`
+- L192 `_worker`
+- L220 `start_preview_worker`
+- L226 `stop_preview_worker`
 
 ## `app/services/receipt_sync.py`
 
@@ -95,8 +104,8 @@
 - L30 `send`
 - L36 `release_copy`
 - L48 `drain`
-- L91 `reconnect`
-- L97 `worker`
+- L92 `reconnect`
+- L98 `worker`
 
 ## `app/services/trip_spreadsheet.py`
 

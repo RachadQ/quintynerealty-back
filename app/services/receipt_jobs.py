@@ -13,6 +13,7 @@ from pymongo import ReturnDocument
 from app.config import get_settings
 from app.database import get_database
 from app.models import utcnow
+from app.services import onedrive
 from app.services.ocr import extract_document, suggested_fields, warm_ocr_engine
 from app.services.receipt_items import extract_items, printed_hst_rate
 
@@ -39,22 +40,59 @@ async def enqueue_preview_job(job_id: UUID) -> None:
     _wake_worker.set()
 
 
-async def cleanup_expired_preview_jobs() -> int:
-    """Delete expired job metadata plus GridFS files and their chunk documents."""
+async def read_preview(job, bucket):
+    try:
+        stream = await bucket.open_download_stream(job["gridfs_file_id"])
+        data = await stream.read()
+        if data and len(data) == job.get("size_bytes", len(data)):
+            return data
+    except Exception:
+        if not job.get("temporary"):
+            raise
+    if job.get("temporary"):
+        return await onedrive.preview_bytes(job["temporary"])
+    from gridfs.errors import NoFile
+    raise NoFile("Temporary receipt unavailable")
+
+
+async def purge_preview(job):
+    """Purge private preview data even when cloud cleanup needs to retry later."""
     db = get_database()
+    key = job["_id"]
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
+    if job.get("gridfs_file_id") is not None:
+        with suppress(Exception):
+            await bucket.delete(job["gridfs_file_id"])
+    if job.get("temporary") and not await db.receipts.find_one({"_id": key}, {"_id": 1}):
+        try:
+            await asyncio.wait_for(onedrive.remove_preview(job["temporary"]), 20)
+        except Exception as exc:
+            logger.warning("Temporary OneDrive cleanup deferred (%s)", type(exc).__name__)
+            await db.ocr_preview_jobs.replace_one({"_id": key, "status": "discarding"}, {
+                "_id": key, "status": "discarding", "temporary": job["temporary"],
+                "expires_at": utcnow() + timedelta(minutes=2),
+            })
+            return False
+    await db.ocr_preview_jobs.delete_one({"_id": key, "status": "discarding"})
+    return True
+
+
+async def cleanup_expired_preview_jobs() -> int:
+    db = get_database()
     now = utcnow()
-    deleted_files = 0
+    bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     async for stored_file in bucket.find({"metadata.expires_at": {"$lte": now}}):
         with suppress(Exception):
             await bucket.delete(stored_file._id)
-            deleted_files += 1
-    result = await db.ocr_preview_jobs.delete_many({"expires_at": {"$lte": now}})
-    if deleted_files or result.deleted_count:
-        logger.info("Expired receipt previews cleaned", extra={
-            "jobs_deleted": result.deleted_count, "files_deleted": deleted_files,
-        })
-    return int(result.deleted_count)
+    count = 0
+    async for job in db.ocr_preview_jobs.find({"expires_at": {"$lte": now}}):
+        claim = await db.ocr_preview_jobs.find_one_and_update(
+            {"_id": job["_id"], "expires_at": {"$lte": now},
+             "$or": [{"status": {"$ne": "confirming"}}, {"updated_at": {"$lt": now - timedelta(minutes=5)}}]},
+            {"$set": {"status": "discarding", "expires_at": now + timedelta(minutes=1)}})
+        if claim:
+            count += int(await purge_preview(claim))
+    return count
 
 
 async def _claim_job() -> dict[str, Any] | None:
@@ -83,8 +121,13 @@ async def _process_job(job: dict[str, Any]) -> None:
 
     try:
         logger.info("[JOB-STEP] Downloading file from GridFS (file_id=%s)", job.get("gridfs_file_id"))
-        stream = await bucket.open_download_stream(job["gridfs_file_id"])
-        content = await stream.read()
+        content = await read_preview(job, bucket)
+        try:
+            if not job.get("temporary") and await onedrive.connected():
+                await stage("staging")
+                await asyncio.wait_for(onedrive.stage_preview(job, content), 25)
+        except Exception as exc:
+            logger.warning("OneDrive staging unavailable (%s)", type(exc).__name__)
         logger.info("[JOB-STEP] Downloaded %d bytes from GridFS for job %s", len(content), job_id)
         if job["mime_type"].startswith("image/"):
             await stage("ocr")

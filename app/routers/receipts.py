@@ -1,9 +1,10 @@
 import asyncio
 import logging
 import re
+import unicodedata
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
@@ -26,7 +27,7 @@ from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_sync
 from app.services.ocr import extract_text, suggested_total, suggested_vendor, suggested_hst
 from app.services.receipt_items import ReceiptItem, business_totals, parse_items, selected_total
-from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id
+from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
 settings = get_settings()
@@ -78,7 +79,9 @@ def _activity_filter(value: str) -> dict:
 
 
 class ReceiptUpdate(BaseModel):
+    memo: str | None = Field(None, max_length=1000)
     line_items: list[ReceiptItem] | None = Field(None, max_length=300)
+    hst_override: float | None = Field(None, ge=0, allow_inf_nan=False)
     hst_rate_bps: int | None = Field(None, ge=0, le=10000)
     business_activity: BusinessActivity | None = None
     vendor: str | None = Field(default=None, max_length=160)
@@ -195,6 +198,7 @@ def _preview_status(job: dict) -> dict:
         "mime_type": job["mime_type"], "created_at": job["created_at"],
         "needs_processing": stale or status == "queued",
     }
+    item["staged"] = bool(job.get("temporary", {}).get("file_id"))
     if job.get("review_draft"):
         item["review_draft"] = job["review_draft"]
     if status == "completed":
@@ -220,6 +224,7 @@ class ReviewDraft(BaseModel):
     model_config = {"allow_inf_nan": False}
     items: list[DraftItem] = Field(min_length=1, max_length=300)
     rate: float | Literal[""]
+    hst_override: float | Literal[""] | None = None
 
 
 @router.patch("/preview/{job_id}/review")
@@ -263,6 +268,19 @@ async def list_receipt_preview_jobs(ids: str | None = None, actor: dict = Depend
     return [_preview_status(job) async for job in cursor]
 
 
+@router.delete("/preview/{job_id}")
+async def discard_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+    job = await get_database().ocr_preview_jobs.find_one_and_update(
+        {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
+         "status": {"$in": ["completed", "failed", "queued"]}},
+        {"$set": {"status": "discarding", "expires_at": utcnow()}})
+    if not job:
+        raise HTTPException(409, "Preview is busy or no longer available. Refresh and try again.")
+    removed = await purge_preview(job)
+    await write_audit("RECEIPT_PREVIEW_DISCARDED", actor["_id"], "receipt_preview", job_id)
+    return {"cleanup_pending": not removed}
+
+
 @router.get("/preview/{job_id}")
 async def get_receipt_preview_job(
     job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
@@ -275,22 +293,48 @@ async def get_receipt_preview_job(
     return _preview_status(job)
 
 
+def _preview_jpeg(content: bytes) -> bytes:
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(content)) as image:
+        if image.width * image.height > 50_000_000:
+            raise ValueError("Image too large to render")
+        image.thumbnail((1600, 2000))
+        upright = ImageOps.exif_transpose(image)
+        if upright.has_transparency_data:
+            rgba = upright.convert("RGBA")
+            upright = Image.new("RGB", rgba.size, "white")
+            upright.paste(rgba, mask=rgba.getchannel("A"))
+        output = BytesIO()
+        upright.convert("RGB").save(output, "JPEG", quality=84)
+        return output.getvalue()
+
+
 @router.get("/preview/{job_id}/file")
 async def get_receipt_preview_file(
-    job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
+    job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE")), thumbnail: bool = False,
 ):
-    job = await get_database().ocr_preview_jobs.find_one({"_id": job_id, "document_type": "receipt", "created_by": actor["_id"]})
+    db = get_database()
+    job = await db.ocr_preview_jobs.find_one({
+        "_id": job_id, "document_type": "receipt", "created_by": actor["_id"], "expires_at": {"$gt": utcnow()},
+    })
     if not job:
         raise HTTPException(404, "Receipt preview job not found or expired")
-    bucket = AsyncIOMotorGridFSBucket(get_database(), bucket_name="ocr_preview_uploads")
+    bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     try:
-        stream = await bucket.open_download_stream(job["gridfs_file_id"])
-        content = await stream.read()
-    except Exception as exc:
+        content = await read_preview(job, bucket)
+    except (NoFile, CorruptGridFile) as exc:
         raise HTTPException(404, "Temporary receipt file is no longer available") from exc
-    return Response(content, media_type=job["mime_type"], headers={
-        "Content-Disposition": f'inline; filename="{job["filename"]}"',
-        "Cache-Control": "private, no-store",
+    mime = job["mime_type"]
+    if thumbnail and mime.startswith("image/"):
+        try:
+            content = await asyncio.to_thread(_preview_jpeg, content)
+            mime = "image/jpeg"
+        except (OSError, ValueError, SyntaxError):
+            # A browser may support formats unavailable to the server.
+            pass
+    return Response(content, media_type=mime, headers={
+        "Content-Disposition": "inline", "Cache-Control": "private, no-store",
     })
 
 
@@ -308,13 +352,40 @@ def _safe_filename(filename: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", name)[:180] or "upload"
 
 
+def _business_subtotal(total: float | None, hst: float | None) -> float | None:
+    if total is None:
+        return None
+    net = Decimal(str(total)) - Decimal(str(hst or 0))
+    return float(net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _receipt_filename(vendor: str | None, category: str, incurred_at: date, mime: str, original: str) -> str:
+    codes = {"gas": "GAS", "client_meals": "MEAL", "maintenance": "MAINT",
+             "job_expense": "EXP", "other": "OTH"}
+    extensions = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+                  "image/heic": ".heic", "image/heif": ".heif", "application/pdf": ".pdf"}
+    extension = extensions[mime]
+    if mime == "image/jpeg" and Path(original).suffix.lower() in {".jpeg", ".jfif"}:
+        extension = Path(original).suffix.lower()
+    ascii_name = unicodedata.normalize("NFKD", vendor or "").encode("ascii", "ignore").decode()
+    name = re.sub(r"[^a-zA-Z0-9-]+", "-", ascii_name)[:80].strip("-") or "Receipt"
+    return f"{name}_{codes[category]}_{incurred_at.isoformat()}{extension}"
+
+
+class PreviewUpload(UploadFile):
+    """Only the authenticated confirmation handler can attach a staged job."""
+    job: dict
+
+
 @router.post("", status_code=201)
 async def upload_receipt(
     file: UploadFile = File(...), category: str = Form("other"), document_type: str = Form("receipt"),
     transaction_type: str = Form("expense"), incurred_at: date = Form(default_factory=date.today),
     amount: float | None = Form(None, ge=0, allow_inf_nan=False), vendor: str | None = Form(None), currency: str = Form("CAD"),
+    memo: str | None = Form(None, max_length=1000),
     vehicle_id: UUID | None = Form(None), fuel_litres: float | None = Form(None),
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
+    hst_override: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_reviewed: bool = Form(False),
     business_activity: BusinessActivity = Form("other"),
     line_items: str | None = Form(None),
@@ -337,7 +408,6 @@ async def upload_receipt(
     mime_type = _normalize_upload_mime(file.content_type, file.filename, content)
     if mime_type not in ALLOWED_TYPES:
         raise HTTPException(415, "Upload a JPEG, PNG, WebP, or PDF file")
-    filename = _safe_filename(file.filename or "upload")
     ocr_text = ocr_text_override.strip() if ocr_text_override is not None else ""
     if ocr_text_override is None and mime_type.startswith("image/"):
         try:
@@ -345,7 +415,8 @@ async def upload_receipt(
         except Exception:
             ocr_text = ""
     detected_amount = suggested_total(ocr_text)
-    detected_vendor = suggested_vendor(ocr_text)
+    saved_vendor = (vendor or "").strip() or suggested_vendor(ocr_text)
+    filename = _receipt_filename(saved_vendor, category, incurred_at, mime_type, file.filename or "")
     recorded_amount = amount if amount is not None else detected_amount
     recorded_hst = hst_amount if hst_amount is not None else (None if hst_reviewed else suggested_hst(ocr_text))
     reviewed_items = None
@@ -364,16 +435,17 @@ async def upload_receipt(
         if not reviewed_items:
             raise HTTPException(422, "Add items before applying an HST rate")
         try:
-            recorded_amount, recorded_hst = business_totals(reviewed_items, hst_rate_bps)
+            recorded_amount, recorded_hst = business_totals(reviewed_items, hst_rate_bps, hst_override)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
     if recorded_hst is not None and recorded_amount is not None and recorded_hst > recorded_amount:
         raise HTTPException(422, "HST cannot exceed the business total")
     year = str(incurred_at.year)
     drive_data: dict[str, str] = {}
-    receipt_id = uuid4()
+    staged = file.job if isinstance(file, PreviewUpload) and file.job.get("temporary") else None
+    receipt_id = staged["_id"] if staged else uuid4()
     storage_provider = "gridfs"
-    if await onedrive.connected():
+    if not staged and await onedrive.connected():
         try:
             drive_data = await receipt_sync.send(receipt_id, content, filename, mime_type, incurred_at, category)
             storage_provider = "onedrive"
@@ -381,8 +453,10 @@ async def upload_receipt(
             logging.getLogger(__name__).warning("OneDrive upload deferred (%s)", type(exc).__name__)
     queue = {}
     if storage_provider != "onedrive":
-        queue = {"onedrive_pending": True, "sync_after": utcnow()}
-        if settings.google_drive_credentials_json and settings.google_drive_root_folder_id:
+        queue = {"named_receipt": True, "onedrive_pending": True, "sync_after": utcnow()}
+        if staged:
+            queue["temporary"] = staged["temporary"]
+        elif settings.google_drive_credentials_json and settings.google_drive_root_folder_id:
             try:
                 drive = DriveStorage(settings.google_drive_credentials_json, settings.google_drive_root_folder_id)
                 folders = ["Receipts", year, category.replace("_", " ").title()]
@@ -405,8 +479,10 @@ async def upload_receipt(
     document = {
         "_id": receipt_id, **queue, "document_type": document_type, "transaction_type": transaction_type,
         "business_activity": business_activity, "line_items": reviewed_items, "receipt_total": receipt_total,
-        "hst_rate_bps": hst_rate_bps,
-        "category": category, "vendor": vendor or detected_vendor, "amount": recorded_amount, "hst_amount": round(recorded_hst, 2) if recorded_hst is not None else None,
+        "hst_rate_bps": hst_rate_bps, "hst_override": hst_override if hst_rate_bps is not None else None,
+        "memo": (memo or "").strip() or None,
+        "business_subtotal": _business_subtotal(recorded_amount, recorded_hst),
+        "category": category, "vendor": saved_vendor, "amount": recorded_amount, "hst_amount": round(recorded_hst, 2) if recorded_hst is not None else None,
         "currency": cleaned_currency, "incurred_at": datetime.combine(incurred_at, time.min, tzinfo=timezone.utc),
         "filename": filename, "mime_type": mime_type, "size_bytes": len(content), "ocr_text": ocr_text,
         "vehicle_id": vehicle_id, "fuel_litres": fuel_litres,
@@ -415,6 +491,12 @@ async def upload_receipt(
     }
     await get_database().receipts.insert_one(document)
     await write_audit("RECEIPT_UPLOADED", actor["_id"], document_type, document["_id"])
+    if staged:
+        # Commit the durable outbox before moving the cloud file. A failed move is retryable.
+        with suppress(Exception):
+            await receipt_sync.drain(only_id=receipt_id)
+            document = await get_database().receipts.find_one({"_id": receipt_id}) or document
+        document.pop("temporary", None)
     return serialize(document)
 
 
@@ -423,8 +505,10 @@ async def upload_receipt_from_preview(
     job_id: UUID, category: str = Form("other"), document_type: str = Form("receipt"),
     transaction_type: str = Form("expense"), incurred_at: date = Form(default_factory=date.today),
     amount: float | None = Form(None, ge=0, allow_inf_nan=False), vendor: str | None = Form(None), currency: str = Form("CAD"),
+    memo: str | None = Form(None, max_length=1000),
     vehicle_id: UUID | None = Form(None), fuel_litres: float | None = Form(None),
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
+    hst_override: float | None = Form(None, ge=0, allow_inf_nan=False),
     hst_reviewed: bool = Form(False),
     business_activity: BusinessActivity = Form("other"),
     line_items: str | None = Form(None),
@@ -444,23 +528,23 @@ async def upload_receipt_from_preview(
         raise HTTPException(409, "Receipt preview is not ready, expired, or already being confirmed")
     bucket = AsyncIOMotorGridFSBucket(db, bucket_name="ocr_preview_uploads")
     try:
-        stream = await bucket.open_download_stream(job["gridfs_file_id"])
-        content = await stream.read()
+        content = await read_preview(job, bucket)
         reviewed_text = ocr_text_override
         if reviewed_text is None:
             reviewed_text = str(job.get("result", {}).get("ocr_text", ""))
-        upload = UploadFile(
+        upload = PreviewUpload(
             file=BytesIO(content), filename=job["filename"], size=len(content),
             headers=Headers({"content-type": job["mime_type"]}),
         )
+        upload.job = job
         saved = await upload_receipt(
             file=upload, category=category, document_type=document_type,
             transaction_type=transaction_type, incurred_at=incurred_at, amount=amount,
-            vendor=vendor, currency=currency,
+            vendor=vendor, memo=memo, currency=currency,
             vehicle_id=vehicle_id, fuel_litres=fuel_litres,
             business_activity=business_activity, hst_amount=hst_amount, hst_reviewed=hst_reviewed,
             ocr_text_override=reviewed_text, line_items=line_items, receipt_total=receipt_total,
-            hst_rate_bps=hst_rate_bps, actor=actor,
+            hst_rate_bps=hst_rate_bps, hst_override=hst_override, actor=actor,
         )
     except Exception:
         await db.ocr_preview_jobs.update_one(
@@ -491,6 +575,8 @@ async def list_receipts(year: int | None = None, category: str | None = None, do
     async for item in db.receipts.find(query).sort("incurred_at", -1):
         if item.get("currency") in ("CHF", None, ""):
             item["currency"] = "CAD"
+        item.pop("temporary", None)
+        item["business_subtotal"] = _business_subtotal(item.get("amount"), item.get("hst_amount"))
         items.append(item)
     # Use the built-in _id index and only return the current user's drafts.
     by_key = {f"{actor['_id']}:{item['_id']}": item for item in items}
@@ -571,13 +657,18 @@ async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_perm
 @router.patch("/{receipt_id}")
 async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     changes = payload.model_dump(exclude_none=True)
+    if "memo" in payload.model_fields_set:
+        changes["memo"] = (payload.memo or "").strip() or None
     if "hst_amount" in payload.model_fields_set:
         changes["hst_amount"] = payload.hst_amount
-    if "line_items" in changes or "hst_rate_bps" in changes:
+    if "line_items" in changes or "hst_rate_bps" in changes or "hst_override" in changes:
         if not changes.get("line_items") or "hst_rate_bps" not in changes:
             raise HTTPException(422, "Provide receipt items and an HST rate together")
         try:
-            changes["amount"], changes["hst_amount"] = business_totals(changes["line_items"], changes["hst_rate_bps"])
+            changes["hst_override"] = payload.hst_override
+            changes["amount"], changes["hst_amount"] = business_totals(
+                changes["line_items"], changes["hst_rate_bps"], payload.hst_override
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
     if "category" in changes and changes["category"] not in CATEGORIES:
@@ -598,6 +689,7 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
             raise HTTPException(422, "HST cannot exceed the receipt total")
         if changes.get("hst_amount") is not None:
             changes["hst_amount"] = round(changes["hst_amount"], 2)
+        changes["business_subtotal"] = _business_subtotal(total, changes.get("hst_amount", tax))
     changes["updated_at"] = utcnow()
     if "line_items" in changes:
         changes["items_updated_at"] = changes["updated_at"]
@@ -606,7 +698,12 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
         raise HTTPException(404, "Receipt not found")
     if "line_items" in changes:
         await get_database().receipt_review_drafts.delete_one({"_id": f"{actor['_id']}:{receipt_id}"})
-    await write_audit("RECEIPT_UPDATED", actor["_id"], "receipt", receipt_id, changes)
+    audit_changes = dict(changes)
+    if "memo" in audit_changes:
+        audit_changes["memo"] = "updated" if changes["memo"] else "cleared"
+    await write_audit("RECEIPT_UPDATED", actor["_id"], "receipt", receipt_id, audit_changes)
+    item["business_subtotal"] = _business_subtotal(item.get("amount"), item.get("hst_amount"))
+    item.pop("temporary", None)
     return serialize(item)
 
 
@@ -652,7 +749,8 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
             hst_collected += Decimal(str(tax))
         if item.get("amount") is None:
             continue
-        amount = float(item["amount"])
+        # Derive from gross for older receipts too. Never subtract HST twice.
+        amount = _business_subtotal(item["amount"], tax)
         bucket = "income" if item.get("transaction_type") == "income" else "expenses"
         if bucket == "income":
             income += amount
@@ -660,12 +758,15 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
             expenses += amount
             category = item.get("category")
             if category in categories:
-                categories[category] += amount
+                categories[category] = round(categories[category] + amount, 2)
         incurred_at = item["incurred_at"]
-        month_totals[incurred_at.month][bucket] += amount
         week = incurred_at.isocalendar().week
-        week_totals.setdefault(week, {"income": 0.0, "expenses": 0.0})[bucket] += amount
-        year_totals.setdefault(incurred_at.year, {"income": 0.0, "expenses": 0.0})[bucket] += amount
+        for period in (
+            month_totals[incurred_at.month],
+            week_totals.setdefault(week, {"income": 0.0, "expenses": 0.0}),
+            year_totals.setdefault(incurred_at.year, {"income": 0.0, "expenses": 0.0}),
+        ):
+            period[bucket] = round(period[bucket] + amount, 2)
     months = [{"month": value, **month_totals[value]} for value in range(1, 13)]
     weeks = [{"week": value, **week_totals[value]} for value in sorted(week_totals)]
     years = [{"year": value, **year_totals[value]} for value in sorted(year_totals)]
