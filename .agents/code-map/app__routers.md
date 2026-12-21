@@ -122,3 +122,7 @@ ProductInput and the /vending-machines/products endpoints manage pricing assumpt
 - L64 `create_machine` `router.post('', status_code=201)`
 - L74 `update_machine` `router.put('/{machine_id}')`
 - L89 `delete_machine` `router.delete('/{machine_id}', status_code=204)`
+
+- `receipts.py` accepts purchase_kind and invoice_number for direct and preview confirmation.
+
+- Receipt uploads store CAD and original source_currency/source_total. ReceiptUpdate supports foreign conversion. receipt_summary excludes unconverted purchases.

@@ -78,6 +78,9 @@ def _activity_filter(value: str) -> dict:
 
 
 class ReceiptUpdate(BaseModel):
+    source_currency: str | None = Field(None, pattern=r"^(?:[A-Z]{3}|Other)$")
+    source_total: float | None = Field(None, gt=0, allow_inf_nan=False)
+    receipt_total: float | None = Field(None, gt=0, allow_inf_nan=False)
     memo: str | None = Field(None, max_length=1000)
     line_items: list[ReceiptItem] | None = Field(None, max_length=300)
     hst_override: float | None = Field(None, ge=0, allow_inf_nan=False)
@@ -455,6 +458,10 @@ async def upload_receipt(
     file: UploadFile = File(...), category: str = Form("other"), document_type: str = Form("receipt"),
     transaction_type: str = Form("expense"), incurred_at: date = Form(default_factory=date.today),
     amount: float | None = Form(None, ge=0, allow_inf_nan=False), vendor: str | None = Form(None), currency: str = Form("CAD"),
+    source_currency: str | None = Form(None, pattern=r"^(?:[A-Z]{3}|Other)$"),
+    source_total: float | None = Form(None, gt=0, allow_inf_nan=False),
+    purchase_kind: Literal["unknown", "receipt", "invoice"] = Form("unknown"),
+    invoice_number: str | None = Form(None, max_length=80),
     memo: str | None = Form(None, max_length=1000),
     vehicle_id: UUID | None = Form(None), fuel_litres: float | None = Form(None),
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
@@ -468,6 +475,11 @@ async def upload_receipt(
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
     await _validate(category, document_type, transaction_type)
+    if currency.upper() != "CAD":
+        raise HTTPException(422, "Enter the actual CAD charge before saving a foreign receipt")
+    if source_currency or source_total is not None:
+        if not source_currency or source_currency == "CAD" or not source_total or not receipt_total or amount is None or hst_amount is None:
+            raise HTTPException(422, "Provide the original charge, CAD total and Canadian HST")
     if vehicle_id is not None:
         if document_type != "receipt" or category != "gas":
             raise HTTPException(422, "A vehicle can only be assigned to a gas receipt")
@@ -482,12 +494,12 @@ async def upload_receipt(
     if mime_type not in ALLOWED_TYPES:
         raise HTTPException(415, "Upload a JPEG, PNG, WebP, or PDF file")
     ocr_text = ocr_text_override.strip() if ocr_text_override is not None else ""
-    if ocr_text_override is None and mime_type.startswith("image/"):
+    if ocr_text_override is None and (mime_type.startswith("image/") or mime_type == "application/pdf"):
         try:
             ocr_text = await asyncio.to_thread(extract_text, content)
         except Exception:
             ocr_text = ""
-    detected_amount = suggested_total(ocr_text)
+    detected_amount = suggested_total(ocr_text) if purchase_kind != "invoice" else None
     saved_vendor = (vendor or "").strip() or suggested_vendor(ocr_text)
     filename = _receipt_filename(saved_vendor, category, incurred_at, mime_type, file.filename or "")
     recorded_amount = amount if amount is not None else detected_amount
@@ -548,15 +560,16 @@ async def upload_receipt(
                 storage_provider = "local"
         await receipt_sync.bucket().upload_from_stream_with_id(receipt_id, filename, content)
     now = utcnow()
-    cleaned_currency = "CAD" if not currency or currency.upper()[:3] == "CHF" else currency.upper()[:3]
     document = {
         "_id": receipt_id, **queue, "document_type": document_type, "transaction_type": transaction_type,
         "business_activity": business_activity, "line_items": reviewed_items, "receipt_total": receipt_total,
         "hst_rate_bps": hst_rate_bps, "hst_override": hst_override if hst_rate_bps is not None else None,
         "memo": (memo or "").strip() or None,
         "business_subtotal": _business_subtotal(recorded_amount, recorded_hst),
+        "purchase_kind": purchase_kind,
+        "invoice_number": (invoice_number or "").strip() or None if purchase_kind == "invoice" else None,
         "category": category, "vendor": saved_vendor, "amount": recorded_amount, "hst_amount": round(recorded_hst, 2) if recorded_hst is not None else None,
-        "currency": cleaned_currency, "incurred_at": datetime.combine(incurred_at, time.min, tzinfo=timezone.utc),
+        "currency": "CAD", "source_currency": source_currency, "source_total": source_total, "incurred_at": datetime.combine(incurred_at, time.min, tzinfo=timezone.utc),
         "filename": filename, "mime_type": mime_type, "size_bytes": len(content), "ocr_text": ocr_text,
         "vehicle_id": vehicle_id, "fuel_litres": fuel_litres,
         "storage_provider": storage_provider, **drive_data, "created_by": actor["_id"], "created_at": now,
@@ -578,6 +591,10 @@ async def upload_receipt_from_preview(
     job_id: UUID, category: str = Form("other"), document_type: str = Form("receipt"),
     transaction_type: str = Form("expense"), incurred_at: date = Form(default_factory=date.today),
     amount: float | None = Form(None, ge=0, allow_inf_nan=False), vendor: str | None = Form(None), currency: str = Form("CAD"),
+    source_currency: str | None = Form(None, pattern=r"^(?:[A-Z]{3}|Other)$"),
+    source_total: float | None = Form(None, gt=0, allow_inf_nan=False),
+    purchase_kind: Literal["unknown", "receipt", "invoice"] = Form("unknown"),
+    invoice_number: str | None = Form(None, max_length=80),
     memo: str | None = Form(None, max_length=1000),
     vehicle_id: UUID | None = Form(None), fuel_litres: float | None = Form(None),
     hst_amount: float | None = Form(None, ge=0, allow_inf_nan=False),
@@ -614,6 +631,8 @@ async def upload_receipt_from_preview(
             file=upload, category=category, document_type=document_type,
             transaction_type=transaction_type, incurred_at=incurred_at, amount=amount,
             vendor=vendor, memo=memo, currency=currency,
+            source_currency=source_currency, source_total=source_total,
+            purchase_kind=purchase_kind, invoice_number=invoice_number,
             vehicle_id=vehicle_id, fuel_litres=fuel_litres,
             business_activity=business_activity, hst_amount=hst_amount, hst_reviewed=hst_reviewed,
             ocr_text_override=reviewed_text, line_items=line_items, receipt_total=receipt_total,
@@ -757,10 +776,20 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
         raise HTTPException(422, "Invalid transaction type")
     if isinstance(changes.get("incurred_at"), date):
         changes["incurred_at"] = datetime.combine(changes["incurred_at"], time.min, tzinfo=timezone.utc)
+    converting = bool({"source_currency", "source_total", "receipt_total"} & changes.keys())
+    if converting and (not payload.source_currency or payload.source_currency == "CAD" or not payload.source_total
+                       or not payload.receipt_total or changes.get("amount") is None or changes.get("hst_amount") is None):
+        raise HTTPException(422, "Provide the original charge, CAD total and Canadian HST")
     if "hst_amount" in changes or "amount" in changes:
         current = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
         if current is None:
             raise HTTPException(404, "Receipt not found")
+        if converting:
+            if current.get("currency") != payload.source_currency:
+                raise HTTPException(409, "Currency changed. Reload the receipt before converting.")
+            if current.get("line_items") and not changes.get("line_items"):
+                raise HTTPException(422, "Convert the receipt items to CAD as well")
+            changes["currency"] = "CAD"
         if current.get("hst_rate_bps") is not None and "line_items" not in changes:
             raise HTTPException(422, "Edit the business items and HST rate to change this total")
         tax = changes.get("hst_amount", current.get("hst_amount"))
@@ -773,7 +802,10 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
     changes["updated_at"] = utcnow()
     if "line_items" in changes:
         changes["items_updated_at"] = changes["updated_at"]
-    item = await get_database().receipts.find_one_and_update({"_id": receipt_id, "document_type": "receipt", "deleted_at": None}, {"$set": changes}, return_document=ReturnDocument.AFTER)
+    match = {"_id": receipt_id, "document_type": "receipt", "deleted_at": None}
+    if converting:
+        match["currency"] = payload.source_currency
+    item = await get_database().receipts.find_one_and_update(match, {"$set": changes}, return_document=ReturnDocument.AFTER)
     if not item:
         raise HTTPException(404, "Receipt not found")
     if "line_items" in changes:
@@ -821,6 +853,7 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
         tax = item.get("hst_amount")
         if (item.get("currency") or "CAD") not in {"CAD", "CHF"}:
             hst_non_cad += 1
+            continue
         elif tax is None:
             if expense:
                 hst_missing += 1

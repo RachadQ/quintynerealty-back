@@ -123,3 +123,5 @@ business_totals accepts optional manual business HST.
 - L28 `render_csv`
 - L44 `sync`
 - L96 `sync_safely`
+
+- `invoices.py` reads PDFs, classifies purchases and fills missing invoice fields. `ocr.py` and `receipt_jobs.py` merge local suggestions with validated `receipt_items.py` model results.

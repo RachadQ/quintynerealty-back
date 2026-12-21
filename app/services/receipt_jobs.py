@@ -15,6 +15,7 @@ from app.config import get_settings
 from app.database import get_database
 from app.models import utcnow
 from app.services import onedrive
+from app.services.invoices import fill_missing
 from app.services.ocr import extract_document, suggested_fields, warm_ocr_engine
 from app.services.receipt_items import extract_items, printed_hst_rate
 
@@ -131,11 +132,13 @@ async def _process_job(job: dict[str, Any]) -> None:
         except Exception as exc:
             logger.warning("OneDrive staging unavailable (%s)", type(exc).__name__)
         logger.info("[JOB-STEP] Downloaded %d bytes from GridFS for job %s", len(content), job_id)
-        if job["mime_type"].startswith("image/"):
+        if job["mime_type"].startswith("image/") or job["mime_type"] == "application/pdf":
             await stage("ocr")
             logger.info("[JOB-STEP] Launching extract_document in background thread for job %s", job_id)
             try:
-                extraction = await asyncio.wait_for(asyncio.to_thread(extract_document, content), timeout=150)
+                # Allow rendering and OCR on scans within the five-minute job claim.
+                timeout = 240 if job["mime_type"] == "application/pdf" else 150
+                extraction = await asyncio.wait_for(asyncio.to_thread(extract_document, content), timeout=timeout)
             except Exception:
                 extraction = {"text": "", "engine": "unavailable", "confidence": None}
             text = str(extraction["text"])
@@ -162,12 +165,13 @@ async def _process_job(job: dict[str, Any]) -> None:
                 **suggested_fields(""),
                 "ocr_engine": None,
                 "ocr_confidence": None,
-                "message": "OCR preview currently supports receipt images; PDF files can still be stored.",
+                "message": "Enter document details manually.",
             }
         if get_settings().gemini_api_key:
             await stage("items")
         result.update(await extract_items(content, job["mime_type"], result["ocr_text"],
                                           result.get("suggested_amount"), on_retry=lambda n: stage("items", n)))
+        fill_missing(result, result.pop("model_fields", {}))
         result["hst_rate_bps"] = printed_hst_rate(result["ocr_text"])
         update = {"$set": {"status": "completed", "stage": "ready", "result": result,
                            "completed_at": utcnow(), "updated_at": utcnow()}}

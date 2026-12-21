@@ -6,6 +6,8 @@ import time
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
+
+from app.services.invoices import invoice_fields, read_pdf
 from pathlib import Path
 from tempfile import gettempdir
 from threading import Lock
@@ -151,6 +153,8 @@ def warm_ocr_engine() -> None:
 
 
 def extract_document(content: bytes) -> dict[str, str | float | None]:
+    if content.startswith(b"%PDF-"):
+        return read_pdf(content, extract_document)
     start = time.perf_counter()
     logger.info("[OCR-STEP] extract_document called (content size=%d bytes)", len(content))
     image = ImageOps.exif_transpose(Image.open(BytesIO(content))).convert("RGB")
@@ -332,6 +336,10 @@ def suggested_currency(text: str) -> str | None:
     upper = text.upper()
     matches: list[tuple[int, str]] = []
     for currency, pattern in (
+        ("EUR", r"\bEUR\b|\u20ac"), ("GBP", r"\bGBP\b|\u00a3"),
+        ("AUD", r"\bAUD\b|AU\$"), ("NZD", r"\bNZD\b|NZ\$"),
+        ("JPY", r"\bJPY\b"), ("INR", r"\bINR\b|\u20b9"),
+        ("CHF", r"\bCHF\b"), ("CNY", r"\bCNY\b"), ("MXN", r"\bMXN\b"),
         ("CAD", r"\bCAD\b|C\$"), ("USD", r"\bUSD\b|US\$"),
     ):
         match = re.search(pattern, upper)
@@ -430,7 +438,10 @@ def suggested_fields(text: str) -> dict[str, object | None]:
     detected_date = suggested_date(text)
     total = suggested_total(text)
     category = suggested_category(text)
-    litres = suggested_litres(text, total=total)
+    metadata = invoice_fields(text, suggested_date)
+    if metadata["purchase_kind"] == "invoice":
+        total = metadata["suggested_amount"]
+    litres = suggested_litres(text, total=total) if category == "gas" or metadata["purchase_kind"] != "invoice" else None
     return {
         "suggested_vendor": suggested_vendor(text),
         "suggested_amount": total,
@@ -441,6 +452,7 @@ def suggested_fields(text: str) -> dict[str, object | None]:
         "suggested_fuel_litres": litres,
         "suggested_litres": litres,
         "suggested_transaction_type": "expense",
+        **metadata,
     }
 
 
