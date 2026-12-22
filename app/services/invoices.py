@@ -54,6 +54,42 @@ def money(raw):
     return float(re.sub("[.,]", "", value))
 
 
+RECIPIENT = re.compile(
+    r"\b(?:(?:bill(?:ed|ing)?|sold|ship(?:ped)?|invoice(?:d)?)[\s-]*to|billing address|"
+    r"customer(?! copy)|client|factur[\u00e9e] \u00e0)\b", re.I)
+_SELLER = re.compile(r"^(?:from|vendor|supplier|seller|issued by|billed by|bill from)\b\s*:?\s*(.*)", re.I)
+
+
+def invoice_vendor(text, parse_date):
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    vendor = None
+    header = "\n".join(lines[:15])
+    heading = RECIPIENT.search(header)
+    recipient_line = header.count("\n", 0, heading.start()) if heading else 15
+    for i, line in enumerate(lines):
+        # After a buyer heading, only an explicit seller can resume vendor extraction.
+        seller = _SELLER.match(line)
+        if seller:
+            name = seller[1] or (lines[i+1] if i+1 < len(lines) else "")
+            name = RECIPIENT.split(name, maxsplit=1)[0].strip(" |:-")
+            if name and not re.match(r"^(?:id\b|number\b|no\b|#|address\b|invoice\b|date\b)", name, re.I):
+                return name[:160]
+            continue
+        if i < recipient_line and not vendor and re.match(r"^[^\W\d_]", line) and not re.search(
+            r"\b(invoice|facture|inv|due|date|issued|bill|billing|ship|customer|total|amount|payment|description|tax|page|terms|order|account)\b|@", line, re.I
+        ) and not (re.search(r"\d", line) and parse_date(line)):
+            vendor = line[:160]
+    return vendor
+
+
+def _matches_recipient(text, value):
+    heading = RECIPIENT.search(text)
+    if not heading:
+        return False
+    name = re.sub(r"[\W_]+", "", value.casefold())
+    return bool(name and name in re.sub(r"[\W_]+", "", " ".join(text[heading.end():].splitlines()[:5]).casefold()))
+
+
 def invoice_fields(text, parse_date):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     header = "\n".join(lines[:25])
@@ -69,7 +105,6 @@ def invoice_fields(text, parse_date):
     if re.search(r"\b(?:due date|date due|payment due)\b", text, re.I):
         fields["suggested_date"] = None
     totals = []
-    vendor = None
     for i, line in enumerate(lines):
         following = lines[i+1] if i+1 < len(lines) else ""
         pair = line + " " + following
@@ -77,13 +112,6 @@ def invoice_fields(text, parse_date):
             issued = parse_date(pair)
             if issued:
                 fields["suggested_date"] = issued.isoformat()
-        seller = re.match(r"^(?:from|vendor|supplier|seller|issued by)\s*:?\s+(.+)", pair if line.endswith(":") or line.lower() in ("from","vendor","supplier","seller") else line, re.I)
-        if seller:
-            fields.setdefault("suggested_vendor", seller[1][:160])
-        if i < 15 and not vendor and re.match(r"^[^\W\d_]", line) and not re.search(
-            r"\b(invoice|facture|inv|due|date|issued|bill|billing|ship|customer|total|amount|payment|description|tax|page|terms|order|account)\b|@", line, re.I
-        ) and not (re.search(r"\d", line) and parse_date(line)):
-            vendor = line[:160]
         match = _TOTAL.fullmatch(line) or _TOTAL.fullmatch(pair)
         if match and (value := money(match[1])) is not None:
             totals.append((bool(re.search(r"due|payable", line, re.I)), value))
@@ -91,7 +119,7 @@ def invoice_fields(text, parse_date):
             tax = re.search(r"[$]?([\d,]+\.\d{2})$", line) or re.fullmatch(r"[$]?([\d,]+\.\d{2})", following)
             if tax:
                 fields["suggested_hst_amount"] = money(tax[1])
-    fields.setdefault("suggested_vendor", vendor)
+    fields["suggested_vendor"] = invoice_vendor(text, parse_date)
     fields["suggested_amount"] = next((v for due, v in reversed(totals) if not due),
                                       totals[-1][1] if totals else None)
     return fields
@@ -105,6 +133,8 @@ def fill_missing(result, model):
     for key, target, limit in (("vendor", "suggested_vendor", 160), ("invoice_number", "invoice_number", 80)):
         value = model.get(key)
         if not result.get(target) and isinstance(value, str) and value.isprintable():
+            if key == "vendor" and _matches_recipient(result["ocr_text"], value):
+                continue
             result[target] = value.strip()[:limit]
     if not result.get("suggested_date"):
         try:

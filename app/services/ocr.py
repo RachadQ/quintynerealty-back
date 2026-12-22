@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 
-from app.services.invoices import invoice_fields, read_pdf
+from app.services.invoices import RECIPIENT, invoice_fields, invoice_vendor, read_pdf
 from pathlib import Path
 from tempfile import gettempdir
 from threading import Lock
@@ -443,7 +443,7 @@ def suggested_fields(text: str) -> dict[str, object | None]:
         total = metadata["suggested_amount"]
     litres = suggested_litres(text, total=total) if category == "gas" or metadata["purchase_kind"] != "invoice" else None
     return {
-        "suggested_vendor": suggested_vendor(text),
+        "suggested_vendor": None if "suggested_vendor" in metadata else suggested_vendor(text),
         "suggested_amount": total,
         "suggested_hst_amount": suggested_hst(text),
         "suggested_date": detected_date.isoformat() if detected_date else None,
@@ -458,6 +458,8 @@ def suggested_fields(text: str) -> dict[str, object | None]:
 
 
 def suggested_vendor(text: str) -> str | None:
+    if RECIPIENT.search(text) or re.search(r"\b(?:invoice|facture)\b", text, re.I):
+        return invoice_vendor(text, suggested_date)
     ignored = re.compile(
         r"\b(receipt|invoice|tax invoice|customer copy|merchant copy|order|transaction|"
         r"date|time|cashier|register|terminal|welcome|thank you|merci|total|subtotal|"

@@ -29,7 +29,7 @@ hst_breakdown checks printed HST bases and rates against the subtotal and total.
 - L324 `suggested_litres`
 - L364 `suggested_category`
 - L383 `suggested_fields`
-- L402 `suggested_vendor`
+- L460 `suggested_vendor`
 
 ## `app/services/onedrive.py`
 
@@ -124,4 +124,4 @@ business_totals accepts optional manual business HST.
 - L44 `sync`
 - L96 `sync_safely`
 
-- `invoices.py` reads PDFs, classifies purchases and fills missing invoice fields. `ocr.py` and `receipt_jobs.py` merge local suggestions with validated `receipt_items.py` model results.
+- `invoices.py` reads PDFs, classifies purchases and fills missing invoice fields. `invoice_vendor` stops guessing at recipient headings and `_matches_recipient` checks model suggestions. `ocr.py` and `receipt_jobs.py` merge local suggestions with validated `receipt_items.py` model results.
