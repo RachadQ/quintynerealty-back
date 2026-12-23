@@ -1,4 +1,5 @@
 """Saved vending machine locations, using the shared Canadian address lookup."""
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,6 +10,8 @@ from app.audit import write_audit
 from app.database import get_database
 from app.models import serialize, utcnow
 from app.security import require_permission
+from app.services import vending_lookup
+from app.services.vending_stock import apply_history, product_index, stock_line
 from app.routers.vehicles import _client, _geocode, place_suggestions
 
 router = APIRouter(prefix="/vending-machines", tags=["vending-machines"])
@@ -27,6 +30,81 @@ class MachineInput(BaseModel):
         if (self.latitude is None) != (self.longitude is None):
             raise ValueError("Latitude and longitude must be supplied together")
         return self
+
+
+class StockDecision(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    key: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: str | None = Field(None, max_length=36)
+    state: Literal["confirmed", "rejected"]
+    name: str | None = Field(None, min_length=1, max_length=120)
+    barcode: str | None = Field(None, pattern=r"^[0-9]{8,14}$")
+
+
+class StockLookup(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=2, max_length=120)
+    use_ai: bool = False
+
+
+# The existing receipt activity/date index covers this filter and newest-first sort.
+_STOCK_FILTER = {
+    "deleted_at": None, "document_type": "receipt", "business_activity": "vending_machine",
+    "transaction_type": "expense", "currency": {"$in": ["CAD", None, ""]},
+    "line_items.0": {"$exists": True},
+}
+_STOCK_FIELDS = {"vendor": 1, "incurred_at": 1, "line_items": 1, "currency": 1,
+                 "hst_rate_bps": 1, "vending_reviews": 1}
+
+
+@router.get("/stock-review")
+async def list_stock_lines(_: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
+    db = get_database()
+    products = product_index([row["name"] async for row in db.vending_products.find(
+        {"deleted_at": None}, {"name": 1})])
+    rows = []
+    async for receipt in db.receipts.find(_STOCK_FILTER, _STOCK_FIELDS).sort("incurred_at", -1):
+        for index in range(len(receipt["line_items"])):
+            line = stock_line(receipt, index, products)
+            if line:
+                rows.append({**line, "receipt_id": str(receipt["_id"]), "vendor": receipt.get("vendor"),
+                             "date": receipt.get("incurred_at")})
+    apply_history(rows)
+    return rows
+
+
+@router.post("/stock-review/lookup")
+async def lookup_stock(payload: StockLookup, _: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
+    return await vending_lookup.lookup(payload.name, payload.use_ai)
+
+
+@router.put("/stock-review/{receipt_id}/{index}")
+async def review_stock(receipt_id: UUID, index: int, payload: StockDecision,
+                       actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
+    db = get_database()
+    query = {**_STOCK_FILTER, "_id": receipt_id}
+    receipt = await db.receipts.find_one(query, _STOCK_FIELDS)
+    if not receipt:
+        raise HTTPException(404, "This vending purchase is no longer available.")
+    line = stock_line(receipt, index)
+    if not line or line["key"] != payload.key or line["revision"] != payload.revision:
+        raise HTTPException(409, "This receipt or decision changed. Refresh the list and review it again.")
+    confirmed = payload.state == "confirmed"
+    if confirmed and not payload.name:
+        raise HTTPException(422, "Enter the product name to confirm stock.")
+    decision = {"key": line["key"], "state": payload.state, "revision": str(uuid4()),
+                "name": payload.name if confirmed else None, "barcode": payload.barcode if confirmed else None,
+                "reviewed_by": str(actor["_id"]), "reviewed_at": utcnow()}
+    # Check the original line and previous decision atomically. Different rows can be reviewed independently.
+    path = f"vending_reviews.{index}"
+    query[f"line_items.{index}"] = receipt["line_items"][index]
+    query[path] = receipt.get("vending_reviews", {}).get(str(index))
+    result = await db.receipts.update_one(query, {"$set": {path: decision}})
+    if not result.matched_count:
+        raise HTTPException(409, "This receipt or decision changed. Refresh the list and review it again.")
+    await write_audit("VENDING_STOCK_REVIEWED", actor["_id"], "receipt", receipt_id,
+                      {"line_index": index, "state": payload.state, "previous": line["state"]})
+    return {key: decision[key] for key in ("state", "name", "barcode", "revision")}
 
 
 class ProductInput(BaseModel):

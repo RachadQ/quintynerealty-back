@@ -56,6 +56,14 @@ hst_breakdown checks printed HST bases and rates against the subtotal and total.
 - L333 `rename_file`
 - L350 `download`
 
+## `app/services/vending_stock.py`
+
+- stock_line projects eligible receipt lines. apply_history suggests previously confirmed vendor and description matches without approving new purchases.
+
+## `app/services/vending_lookup.py`
+
+- lookup searches Open Food Facts on demand. expand_name uses the existing Gemini configuration for unverified suggestions.
+
 ## `app/services/product_lookup.py`
 
 - L17 `_public_url`

@@ -120,6 +120,8 @@ Itemized uploads, drafts and edits support hst_override.
 
 ## `app/routers/vending.py`
 
+The admin-only /vending-machines/stock-review routes list_stock_lines, lookup_stock and review_stock project eligible items, search by name on demand and record explicit decisions with revision checks.
+
 ProductInput and the /vending-machines/products endpoints manage pricing assumptions shared across machines or assigned to one.
 
 - L17 `MachineInput`

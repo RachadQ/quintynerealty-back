@@ -684,6 +684,7 @@ async def list_receipts(year: int | None = None, category: str | None = None, do
         if item.get("currency") in ("CHF", None, ""):
             item["currency"] = "CAD"
         item.pop("temporary", None)
+        item.pop("vending_reviews", None)
         item["category_label"] = labels.get(item.get("category"))
         item["business_subtotal"] = _business_subtotal(item.get("amount"), item.get("hst_amount"))
         items.append(item)
@@ -836,6 +837,7 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
     await write_audit("RECEIPT_UPDATED", actor["_id"], "receipt", receipt_id, audit_changes)
     item["business_subtotal"] = _business_subtotal(item.get("amount"), item.get("hst_amount"))
     item.pop("temporary", None)
+    item.pop("vending_reviews", None)
     return serialize(item)
 
 
