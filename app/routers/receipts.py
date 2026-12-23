@@ -25,7 +25,7 @@ from app.database import get_database
 from app.models import serialize, utcnow
 from app.security import require_permission, visible_receipts
 from app.services.drive import DriveStorage
-from app.services import onedrive, receipt_categories, receipt_sync
+from app.services import business_activities, onedrive, receipt_categories, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
 from app.services.receipt_items import ReceiptItem, business_totals, match_hst_items, parse_items, recover_preview_items, selected_total
 from app.services.receipt_jobs import enqueue_preview_job, process_preview_job_by_id, purge_preview, read_preview
@@ -69,7 +69,7 @@ def _normalize_upload_mime(content_type: str | None, filename: str | None, conte
     return ct
 
 
-BusinessActivity = Literal["vending_machine", "third_party_sales", "rentals", "other"]
+BusinessActivity = str
 
 
 def _activity_filter(value: str) -> dict:
@@ -416,6 +416,20 @@ class CategoryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
+@router.get("/business-activities")
+async def list_business_activities(actor: dict = Depends(require_permission("RECEIPTS_READ"))):
+    return await business_activities.choices(get_database())
+
+
+@router.post("/business-activities", status_code=201)
+async def add_business_activity(payload: CategoryCreate, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
+    if not actor.get("is_super_admin"):
+        raise HTTPException(403, "Only administrators can create business types.")
+    row = await business_activities.create(get_database(), payload.name, actor["_id"])
+    await write_audit("BUSINESS_ACTIVITY_CREATED", actor["_id"], "business_activity", row["id"])
+    return row
+
+
 @router.get("/categories")
 async def list_categories(actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
     labels = await receipt_categories.labels(get_database())
@@ -490,6 +504,7 @@ async def upload_receipt(
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
+    await business_activities.validate(get_database(), business_activity)
     await _validate(category, document_type, transaction_type)
     if currency.upper() != "CAD":
         raise HTTPException(422, "Enter the actual CAD charge before saving a foreign receipt")
@@ -634,6 +649,7 @@ async def upload_receipt_from_preview(
     ocr_text_override: str | None = Form(None),
     actor: dict = Depends(require_permission("RECEIPTS_CREATE")),
 ):
+    await business_activities.validate(get_database(), business_activity)
     await _validate(category, document_type, transaction_type)
     db = get_database()
     job = await db.ocr_preview_jobs.find_one_and_update(
@@ -687,6 +703,7 @@ async def list_receipts(year: int | None = None, category: str | None = None, do
                         actor: dict = Depends(require_permission("RECEIPTS_READ"))):
     query = visible_receipts(actor)
     if business_activity is not None:
+        await business_activities.validate(get_database(), business_activity)
         query.update(_activity_filter(business_activity))
     if year:
         query["incurred_at"] = {"$gte": datetime(year, 1, 1, tzinfo=timezone.utc), "$lt": datetime(year + 1, 1, 1, tzinfo=timezone.utc)}
@@ -787,6 +804,8 @@ async def download_receipt_file(receipt_id: UUID, actor: dict = Depends(require_
 @router.patch("/{receipt_id}")
 async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     changes = payload.model_dump(exclude_none=True)
+    if "business_activity" in changes:
+        await business_activities.validate(get_database(), changes["business_activity"])
     if "memo" in payload.model_fields_set:
         changes["memo"] = (payload.memo or "").strip() or None
     if "hst_amount" in payload.model_fields_set:
@@ -874,6 +893,7 @@ async def receipt_summary(year: int | Literal["all"] = date.today().year, curren
         raise HTTPException(422, "Year must be between 1900 and 9998")
     match = {"deleted_at": None, "document_type": "receipt"}
     if business_activity is not None:
+        await business_activities.validate(get_database(), business_activity)
         match.update(_activity_filter(business_activity))
     if year != "all":
         start, end = datetime(year, 1, 1, tzinfo=timezone.utc), datetime(year + 1, 1, 1, tzinfo=timezone.utc)

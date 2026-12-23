@@ -1,5 +1,9 @@
 # app/services
 
+## `app/services/business_activities.py`
+
+- `choices`, `validate` and `create` combine built-ins with shared custom types keyed by normalized MongoDB IDs.
+
 ## `app/services/currency.py`
 
 - L12 `rates_for`
