@@ -49,6 +49,7 @@ Itemized uploads, drafts and edits support hst_override.
 
 - L49 `_normalize_upload_mime`
 - L75 `_activity_filter`
+- Employees can enter new receipts and manage their own unsaved previews. Category management and saved edits require a super admin.
 - `ReceiptUpdate` accepts a business_subtotal for non-itemized amounts and derives the total with HST.
 - L96 `_create_single_preview_job`
 - L137 `preview_receipt_ocr` `router.post('/preview', status_code=202)`
@@ -104,6 +105,7 @@ Itemized uploads, drafts and edits support hst_override.
 - L279 `place_suggestions` `router.get('/place-suggestions')`
 - L351 `list_vehicles` `router.get('')`
 - L385 `create_vehicle` `router.post('', status_code=201)`
+- Insurance, default vehicle, spreadsheet retry and removing saved shortcuts require admin update rights.
 - L401 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
 - L416 `set_default_vehicle` `router.patch('/{vehicle_id}/default')`
 - L431 `delete_vehicle` `router.delete('/{vehicle_id}', status_code=204)`

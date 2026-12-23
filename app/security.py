@@ -81,19 +81,27 @@ async def user_permissions(user: dict) -> set[str]:
     if user.get("is_super_admin"):
         return {"*"}
     role_ids = user.get("role_ids", [])
-    cursor = get_database().roles.find({"_id": {"$in": role_ids}, "is_active": True}, {"permissions": 1})
+    cursor = get_database().roles.find({"_id": {"$in": role_ids}, "is_active": True}, {"permissions": 1, "code": 1})
     permissions: set[str] = set()
     async for role in cursor:
-        permissions.update(role.get("permissions", []))
-    # Ignore legacy write grants and wildcards even before a role is edited.
-    return permissions.intersection(ROLE_PERMISSIONS)
+        grants = ROLE_PERMISSIONS.intersection(role.get("permissions", []))
+        permissions.update(grants)
+        # Only the Employee role adds entry rights. Ignore legacy write grants and wildcards.
+        if role.get("code") == "EMPLOYEE" and "RECEIPTS_READ" in grants:
+            permissions.add("RECEIPTS_CREATE")
+    return permissions
 
 
-def require_permission(permission: str) -> Callable:
+def require_permission(permission: str, *, preview_draft: bool = False) -> Callable:
     async def dependency(request: Request, user: dict = Depends(get_current_user)) -> dict:
         if user.get("is_super_admin"):
             return user
-        if request.method not in {"GET", "HEAD"} or permission not in ROLE_PERMISSIONS:
+        reading = request.method in {"GET", "HEAD"} and permission in ROLE_PERMISSIONS
+        entering = permission == "RECEIPTS_CREATE" and (
+            request.method in {"GET", "HEAD", "POST"} or
+            (preview_draft and request.method in {"PATCH", "DELETE"})
+        )
+        if not (reading or entering):
             raise HTTPException(status_code=403, detail="Super administrator access required")
         if permission not in await user_permissions(user):
             raise HTTPException(status_code=403, detail="Insufficient permission")

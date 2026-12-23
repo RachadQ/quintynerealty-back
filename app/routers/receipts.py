@@ -260,7 +260,7 @@ class ReviewDraft(BaseModel):
 
 
 @router.patch("/preview/{job_id}/review")
-async def draft_preview(job_id: UUID, draft: ReviewDraft, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+async def draft_preview(job_id: UUID, draft: ReviewDraft, actor: dict = Depends(require_permission("RECEIPTS_CREATE", preview_draft=True))):
     result = await get_database().ocr_preview_jobs.update_one({
         "_id": job_id, "created_by": actor["_id"], "document_type": "receipt",
         "status": {"$in": ["completed", "failed"]},
@@ -323,7 +323,7 @@ async def list_receipt_preview_jobs(ids: str | None = None, actor: dict = Depend
 
 
 @router.delete("/preview/{job_id}")
-async def discard_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+async def discard_preview(job_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE", preview_draft=True))):
     jobs = get_database().ocr_preview_jobs
     owner = {"_id": job_id, "created_by": actor["_id"], "document_type": "receipt"}
     job = await jobs.find_one_and_update(
@@ -409,7 +409,7 @@ async def list_categories(actor: dict = Depends(require_permission("RECEIPTS_CRE
 
 
 @router.post("/categories", status_code=201)
-async def add_category(payload: CategoryCreate, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+async def add_category(payload: CategoryCreate, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     category = await receipt_categories.create_category(get_database(), payload.name, actor["_id"])
     await write_audit("RECEIPT_CATEGORY_CREATED", actor["_id"], "receipt_category", category["id"])
     return category

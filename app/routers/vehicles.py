@@ -399,7 +399,7 @@ async def create_vehicle(payload: VehicleCreate, actor: dict = Depends(require_p
 
 @router.patch("/{vehicle_id}/insurance")
 async def update_vehicle_insurance(vehicle_id: UUID, payload: InsuranceUpdate,
-                                   actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+                                   actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     db = get_database()
     vehicle = await db.vehicles.find_one({"_id": vehicle_id, "deleted_at": None})
     if vehicle is None:
@@ -413,7 +413,7 @@ async def update_vehicle_insurance(vehicle_id: UUID, payload: InsuranceUpdate,
 
 
 @router.patch("/{vehicle_id}/default")
-async def set_default_vehicle(vehicle_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+async def set_default_vehicle(vehicle_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     db = get_database()
     vehicle = await db.vehicles.find_one({"_id": vehicle_id, "deleted_at": None})
     if vehicle is None:
@@ -541,7 +541,7 @@ async def create_trip(vehicle_id: UUID, payload: TripCreate,
 
 @router.post("/{vehicle_id}/trips/{trip_id}/sync-spreadsheet")
 async def retry_trip_spreadsheet(vehicle_id: UUID, trip_id: UUID,
-                                actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+                                actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     trip = await get_database().vehicle_trips.find_one({"_id": trip_id, "vehicle_id": vehicle_id, "deleted_at": None})
     if trip is None:
         raise HTTPException(404, "Trip not found")
@@ -552,7 +552,7 @@ async def retry_trip_spreadsheet(vehicle_id: UUID, trip_id: UUID,
 
 @router.delete("/{vehicle_id}/trips/{trip_id}/bookmark", status_code=204)
 async def remove_bookmark(vehicle_id: UUID, trip_id: UUID,
-                          actor: dict = Depends(require_permission("RECEIPTS_CREATE"))):
+                          actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
     result = await get_database().vehicle_trips.update_one(
         {"_id": trip_id, "vehicle_id": vehicle_id, "created_by": actor["_id"],
          "deleted_at": None, "save_for_reuse": True},
