@@ -49,6 +49,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L31 `set_auth_cookies`
 - L40 `clear_auth_cookies`
 - L45 `get_current_user`
+- `visible_receipts` limits employees to their created_by ID. RECEIPTS_READ_ALL is derived for readers without Employee and permits financial reports.
 - `user_permissions` filters role grants through ROLE_PERMISSIONS. Active EMPLOYEE with RECEIPTS_READ can also create business records. Only super admins can edit or delete saved data or manage configuration.
 - `require_permission` limits employee PATCH and DELETE to owner-scoped temporary preview drafts.
 - L99 `csrf_protect`

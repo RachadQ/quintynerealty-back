@@ -102,6 +102,10 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await ensure_employee_role(db)
     await ensure_categories(db)
     await db.receipts.create_indexes([
+        IndexModel([("created_by", ASCENDING), ("deleted_at", ASCENDING), ("document_type", ASCENDING),
+                    ("incurred_at", DESCENDING)]),
+        IndexModel([("created_by", ASCENDING), ("deleted_at", ASCENDING), ("document_type", ASCENDING),
+                    ("updated_at", DESCENDING)]),
         IndexModel([("deleted_at", ASCENDING), ("document_type", ASCENDING), ("updated_at", DESCENDING)]),
         IndexModel([("outbox_cleanup", ASCENDING)], sparse=True),
         IndexModel([("onedrive_pending", ASCENDING), ("deleted_at", ASCENDING), ("sync_after", ASCENDING)]),

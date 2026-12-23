@@ -22,7 +22,7 @@ from app.audit import write_audit
 from app.config import get_settings
 from app.database import get_database
 from app.models import serialize, utcnow
-from app.security import get_current_user, require_permission, user_permissions
+from app.security import require_permission, visible_receipts
 from app.services.drive import DriveStorage
 from app.services import onedrive, receipt_categories, receipt_sync
 from app.services.ocr import extract_text, hst_breakdown, suggested_total, suggested_vendor, suggested_hst
@@ -287,19 +287,16 @@ async def draft_receipt(receipt_id: UUID, draft: ReviewDraft, actor: dict = Depe
 
 
 @router.get("/activity")
-async def receipt_activity(actor: dict = Depends(get_current_user)):
+async def receipt_activity(actor: dict = Depends(require_permission("RECEIPTS_READ"))):
     """Discover changes across devices without repeatedly sending receipt contents."""
-    permissions = await user_permissions(actor)
-    if not permissions.intersection({"*", "RECEIPTS_READ"}):
-        raise HTTPException(403, "Insufficient permission")
     db = get_database()
-    query = {"deleted_at": None, "document_type": "receipt"}
+    query = visible_receipts(actor)
     count, latest = await asyncio.gather(
         db.receipts.count_documents(query),
         db.receipts.find_one(query, {"updated_at": 1}, sort=[("updated_at", -1)]),
     )
     previews = {}
-    if permissions.intersection({"*", "RECEIPTS_CREATE"}):
+    if actor.get("is_super_admin") or "RECEIPTS_CREATE" in actor["_permissions"]:
         cursor = db.ocr_preview_jobs.find(
             {"created_by": actor["_id"], "document_type": "receipt", "status": {"$ne": "discarding"}},
             {"status": 1},
@@ -671,7 +668,7 @@ async def upload_receipt_from_preview(
 @router.get("")
 async def list_receipts(year: int | None = None, category: str | None = None, document_type: str | None = None, business_activity: BusinessActivity | None = None,
                         actor: dict = Depends(require_permission("RECEIPTS_READ"))):
-    query: dict = {"deleted_at": None, "document_type": "receipt"}
+    query = visible_receipts(actor)
     if business_activity is not None:
         query.update(_activity_filter(business_activity))
     if year:
@@ -716,8 +713,9 @@ def _resolve_local_file(local_path: str | None) -> Path | None:
 
 
 @router.get("/{receipt_id}/file")
-async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_permission("RECEIPTS_READ"))):
-    document = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
+async def download_receipt_file(receipt_id: UUID, actor: dict = Depends(require_permission("RECEIPTS_READ"))):
+    query = {"_id": receipt_id, **visible_receipts(actor)}
+    document = await get_database().receipts.find_one(query)
     if document is None:
         raise HTTPException(404, "Document not found")
     if document.get("storage_provider") == "manual":
@@ -729,7 +727,7 @@ async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_perm
         except (NoFile, CorruptGridFile):
             # Sync may have committed the remote ID and removed the copy during this request.
             document = await get_database().receipts.find_one(
-                {"_id": receipt_id, "document_type": "receipt", "deleted_at": None, "storage_provider": "onedrive"})
+                {**query, "storage_provider": "onedrive"})
             if not document:
                 raise HTTPException(503, "Receipt image temporarily unavailable") from None
     if document.get("storage_provider") == "onedrive":
@@ -852,7 +850,7 @@ async def delete_receipt(receipt_id: UUID, actor: dict = Depends(require_permiss
 
 @router.get("/reports/summary")
 async def receipt_summary(year: int | Literal["all"] = date.today().year, currency: str | None = None, business_activity: BusinessActivity | None = None,
-                          _: dict = Depends(require_permission("RECEIPTS_READ"))):
+                          _: dict = Depends(require_permission("RECEIPTS_READ_ALL"))):
     if year != "all" and (year < 1900 or year > 9998):
         raise HTTPException(422, "Year must be between 1900 and 9998")
     match = {"deleted_at": None, "document_type": "receipt"}

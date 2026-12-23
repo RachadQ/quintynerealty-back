@@ -21,7 +21,7 @@ import httpx
 from app.audit import write_audit
 from app.database import get_database
 from app.models import serialize, utcnow
-from app.security import require_permission
+from app.security import require_permission, visible_receipts
 from app.services.trip_spreadsheet import sync_safely
 
 router = APIRouter(prefix="/vehicles", tags=["vehicles"])
@@ -354,7 +354,7 @@ async def list_vehicles(actor: dict = Depends(require_permission("RECEIPTS_READ"
     if not vehicles:
         return []
     vehicle_ids = [item["_id"] for item in vehicles]
-    receipt_query = {"deleted_at": None, "document_type": "receipt", "category": "gas",
+    receipt_query = {**visible_receipts(actor), "category": "gas",
                      "vehicle_id": {"$in": vehicle_ids}, "fuel_litres": {"$ne": None}}
     trip_query = {"deleted_at": None, "vehicle_id": {"$in": vehicle_ids}}
     receipts, trips = await asyncio.gather(
@@ -371,12 +371,15 @@ async def list_vehicles(actor: dict = Depends(require_permission("RECEIPTS_READ"
     for vehicle in vehicles:
         vehicle_receipts = receipts_by_vehicle[vehicle["_id"]]
         vehicle_trips = trips_by_vehicle[vehicle["_id"]]
+        fuel_trips = vehicle_trips
+        if "created_by" in receipt_query:
+            fuel_trips = [trip for trip in vehicle_trips if trip.get("created_by") == actor["_id"]]
         saved = [
             serialize({key: trip[key] for key in ("_id", "start_location", "end_location", "distance_km", "purpose")})
             for trip in vehicle_trips if trip.get("save_for_reuse") and trip.get("created_by") == actor["_id"]
         ]
-        result.append({**serialize(vehicle), "saved_trips": saved, "fuel": fuel_summary(vehicle, vehicle_receipts, vehicle_trips),
-                       "receipt_usage": receipt_usage(vehicle, vehicle_receipts, vehicle_trips),
+        result.append({**serialize(vehicle), "saved_trips": saved, "fuel": fuel_summary(vehicle, vehicle_receipts, fuel_trips),
+                       "receipt_usage": receipt_usage(vehicle, vehicle_receipts, fuel_trips),
                        "insurance": insurance_summary(vehicle, vehicle_trips, date.today().year)})
     return result
 
@@ -535,6 +538,9 @@ async def create_trip(vehicle_id: UUID, payload: TripCreate,
     if payload.save_for_reuse:
         await write_audit("TRIP_BOOKMARK_CREATED", actor["_id"], "vehicle_trip", trip["_id"])
     result = serialize(trip)
+    # The vehicle-wide allocation may point at a different employee's receipt.
+    if "created_by" in visible_receipts(actor):
+        result.pop("receipt_id", None)
     result["spreadsheet_sync"] = await sync_safely(trip)
     return result
 

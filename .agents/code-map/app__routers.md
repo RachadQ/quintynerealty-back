@@ -73,12 +73,13 @@ Itemized uploads, drafts and edits support hst_override.
 - L373 `PreviewUpload`
 - `upload_receipt` accepts a file or explicit manual_entry=true without file storage via `router.post('', status_code=201)`
 - L501 `upload_receipt_from_preview` `router.post('/from-preview/{job_id}', status_code=201)`
-- L558 `list_receipts` `router.get('')`
+- `receipt_activity`, `download_receipt_file` and `list_receipts` share actor-scoped receipt visibility.
+- `list_receipts` `router.get('')`
 - L586 `_resolve_local_file`
 - L603 `download_receipt_file` `router.get('/{receipt_id}/file')`
 - L654 `update_receipt` `router.patch('/{receipt_id}')`
 - L704 `delete_receipt` `router.delete('/{receipt_id}')`
-- L713 `receipt_summary` `router.get('/reports/summary')`
+- `receipt_summary` requires full receipt access via `router.get('/reports/summary')`
 
 ## `app/routers/vehicles.py`
 
@@ -103,7 +104,7 @@ Itemized uploads, drafts and edits support hst_override.
 - L240 `_catalog`
 - L259 `vehicle_catalog` `router.get('/catalog')`
 - L279 `place_suggestions` `router.get('/place-suggestions')`
-- L351 `list_vehicles` `router.get('')`
+- `list_vehicles` scopes employee fuel usage to their own entries via `router.get('')`
 - L385 `create_vehicle` `router.post('', status_code=201)`
 - Insurance, default vehicle, spreadsheet retry and removing saved shortcuts require admin update rights.
 - L401 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
