@@ -88,28 +88,32 @@ Itemized uploads, drafts and edits support hst_override.
 - L94 `_matches_numbered_address`
 - L100 `VehicleCreate`
 - L110 `InsuranceUpdate`
-- L114 `TripCreate`
-- L125 `RoutePoint`
-- L130 `RouteRequest`
-- L137 `fuel_summary`
-- L151 `receipt_usage`
-- L186 `insurance_summary`
-- L203 `_read_catalog_cache`
-- L215 `_parse_catalog`
-- L222 `_write_catalog_cache`
-- L232 `_catalog`
-- L251 `vehicle_catalog` `router.get('/catalog')`
-- L271 `place_suggestions` `router.get('/place-suggestions')`
-- L343 `list_vehicles` `router.get('')`
-- L377 `create_vehicle` `router.post('', status_code=201)`
-- L393 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
-- L408 `set_default_vehicle` `router.patch('/{vehicle_id}/default')`
-- L423 `delete_vehicle` `router.delete('/{vehicle_id}', status_code=204)`
-- L441 `create_trip` `router.post('/{vehicle_id}/trips', status_code=201)`
-- L476 `retry_trip_spreadsheet` `router.post('/{vehicle_id}/trips/{trip_id}/sync-spreadsheet')`
-- L487 `remove_bookmark` `router.delete('/{vehicle_id}/trips/{trip_id}/bookmark', status_code=204)`
-- L499 `_geocode`
-- L518 `route_distance` `router.post('/route-distance')`
+- L114 `TripDetails`
+- L123 `TripCreate`
+- L128 `TripUpdate`
+- L133 `RoutePoint`
+- L138 `RouteRequest`
+- L145 `fuel_summary`
+- L159 `receipt_usage`
+- L194 `insurance_summary`
+- L211 `_read_catalog_cache`
+- L223 `_parse_catalog`
+- L230 `_write_catalog_cache`
+- L240 `_catalog`
+- L259 `vehicle_catalog` `router.get('/catalog')`
+- L279 `place_suggestions` `router.get('/place-suggestions')`
+- L351 `list_vehicles` `router.get('')`
+- L385 `create_vehicle` `router.post('', status_code=201)`
+- L401 `update_vehicle_insurance` `router.patch('/{vehicle_id}/insurance')`
+- L416 `set_default_vehicle` `router.patch('/{vehicle_id}/default')`
+- L431 `delete_vehicle` `router.delete('/{vehicle_id}', status_code=204)`
+- L449 `list_trips` `router.get('/trips')`
+- L478 `update_trip` `router.put('/{vehicle_id}/trips/{trip_id}')`
+- L508 `create_trip` `router.post('/{vehicle_id}/trips', status_code=201)`
+- L543 `retry_trip_spreadsheet` `router.post('/{vehicle_id}/trips/{trip_id}/sync-spreadsheet')`
+- L554 `remove_bookmark` `router.delete('/{vehicle_id}/trips/{trip_id}/bookmark', status_code=204)`
+- L566 `_geocode`
+- L585 `route_distance` `router.post('/route-distance')`
 
 ## `app/routers/vending.py`
 

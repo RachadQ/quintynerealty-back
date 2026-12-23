@@ -107,6 +107,8 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
         IndexModel([("deleted_at", ASCENDING), ("is_default", ASCENDING)]),
     ])
     await db.vehicle_trips.create_index([("vehicle_id", ASCENDING), ("deleted_at", ASCENDING), ("occurred_at", DESCENDING)])
+    await db.vehicle_trips.create_index([("deleted_at", ASCENDING), ("occurred_at", DESCENDING),
+                                         ("created_at", DESCENDING), ("_id", DESCENDING)])
     await db.vehicle_trips.create_index([("deleted_at", ASCENDING), ("start_location", ASCENDING), ("end_location", ASCENDING)])
     # Cleanup must remove both GridFS files and chunks, so application code owns
     # expiration instead of MongoDB's document-only TTL deletion.

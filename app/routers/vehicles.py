@@ -14,7 +14,7 @@ from io import StringIO
 from uuid import UUID, uuid4
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 import httpx
 
@@ -111,15 +111,23 @@ class InsuranceUpdate(BaseModel):
     monthly_insurance_cost: float = Field(ge=0, le=100000, allow_inf_nan=False)
 
 
-class TripCreate(BaseModel):
-    save_for_reuse: bool = False
+class TripDetails(BaseModel):
     purpose: Literal["business", "personal"] = "business"
-    receipt_id: UUID | None = None
     distance_km: float = Field(gt=0, le=100000, allow_inf_nan=False)
     occurred_at: date = Field(default_factory=date.today)
     notes: str = Field(default="", max_length=500)
     start_location: str = Field(default="", max_length=300)
     end_location: str = Field(default="", max_length=300)
+
+
+class TripCreate(TripDetails):
+    save_for_reuse: bool = False
+    receipt_id: UUID | None = None
+
+
+class TripUpdate(TripDetails):
+    vehicle_id: UUID
+    updated_at: datetime | None
 
 
 class RoutePoint(BaseModel):
@@ -435,6 +443,65 @@ async def delete_vehicle(vehicle_id: UUID, actor: dict = Depends(require_permiss
             await db.vehicles.update_one({"_id": replacement["_id"]},
                                          {"$set": {"is_default": True, "updated_at": now}})
     await write_audit("VEHICLE_DELETED", actor["_id"], "vehicle", vehicle_id)
+
+
+@router.get("/trips")
+async def list_trips(start: date | None = None, end: date | None = None,
+                     page: int = Query(1, ge=1, le=1000000),
+                     _: dict = Depends(require_permission("RECEIPTS_READ"))):
+    if start and end and start > end:
+        raise HTTPException(422, "Start date must be on or before end date")
+    db = get_database()
+    query = {"deleted_at": None}
+    if start or end:
+        bounds = {}
+        if start:
+            bounds["$gte"] = datetime.combine(start, time.min, tzinfo=timezone.utc)
+        if end:
+            bounds["$lte"] = datetime.combine(end, time.max, tzinfo=timezone.utc)
+        query["occurred_at"] = bounds
+    fields = {key: 1 for key in ("vehicle_id", "occurred_at", "purpose", "distance_km",
+                                 "start_location", "end_location", "notes", "updated_at")}
+    rows = await db.vehicle_trips.find(query, fields).sort([
+        ("occurred_at", -1), ("created_at", -1), ("_id", -1)
+    ]).skip((page - 1) * 25).to_list(length=26)
+    vehicles = await db.vehicles.find(
+        {"_id": {"$in": list({row["vehicle_id"] for row in rows})}}, {"name": 1}
+    ).to_list(length=None)
+    names = {v["_id"]: v["name"] for v in vehicles}
+    return {"items": [{**serialize(row), "vehicle_name": names.get(row["vehicle_id"], "Archived vehicle"),
+                       "purpose": row.get("purpose") or "business"} for row in rows[:25]],
+            "has_more": len(rows) > 25}
+
+
+@router.put("/{vehicle_id}/trips/{trip_id}")
+async def update_trip(vehicle_id: UUID, trip_id: UUID, payload: TripUpdate,
+                      actor: dict = Depends(require_permission("RECEIPTS_UPDATE"))):
+    db = get_database()
+    query = {"_id": trip_id, "vehicle_id": vehicle_id, "deleted_at": None}
+    trip = await db.vehicle_trips.find_one(query)
+    if not trip:
+        raise HTTPException(404, "Trip not found")
+    if trip.get("save_for_reuse") and not (payload.start_location.strip() and payload.end_location.strip()):
+        raise HTTPException(422, "Enter both addresses for a reusable trip")
+    changes = {"occurred_at": datetime.combine(payload.occurred_at, time.min, tzinfo=timezone.utc),
+               "purpose": payload.purpose, "distance_km": payload.distance_km,
+               "start_location": payload.start_location.strip(), "end_location": payload.end_location.strip(),
+               "notes": payload.notes.strip(), "updated_at": utcnow(), "updated_by": actor["_id"]}
+    if payload.vehicle_id != vehicle_id:
+        if not await db.vehicles.find_one({"_id": payload.vehicle_id, "deleted_at": None}):
+            raise HTTPException(404, "Vehicle not found")
+        changes.update(vehicle_id=payload.vehicle_id, receipt_id=None)
+    result = await db.vehicle_trips.update_one({**query, "updated_at": payload.updated_at}, {"$set": changes})
+    if not result.matched_count:
+        raise HTTPException(409, "This trip changed. Reload the history before editing again.")
+    await write_audit("VEHICLE_TRIP_UPDATED", actor["_id"], "vehicle_trip", trip_id)
+    sync = await sync_safely(changes)
+    if trip["occurred_at"].year != payload.occurred_at.year:
+        previous = await sync_safely(trip)
+        if previous["status"] != "synced":
+            sync = previous
+    return {"spreadsheet_sync": sync}
 
 
 @router.post("/{vehicle_id}/trips", status_code=201)
