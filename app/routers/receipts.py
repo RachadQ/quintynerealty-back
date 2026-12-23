@@ -87,6 +87,7 @@ class ReceiptUpdate(BaseModel):
     hst_rate_bps: int | None = Field(None, ge=0, le=10000)
     business_activity: BusinessActivity | None = None
     vendor: str | None = Field(default=None, max_length=160)
+    business_subtotal: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     hst_amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     category: str | None = None
@@ -794,7 +795,9 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
     if converting and (not payload.source_currency or payload.source_currency == "CAD" or not payload.source_total
                        or not payload.receipt_total or changes.get("amount") is None or changes.get("hst_amount") is None):
         raise HTTPException(422, "Provide the original charge, CAD total and Canadian HST")
-    if "hst_amount" in changes or "amount" in changes:
+    if "business_subtotal" in changes and ("amount" in changes or converting):
+        raise HTTPException(422, "Provide either the subtotal or the total")
+    if {"business_subtotal", "hst_amount", "amount"} & changes.keys():
         current = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
         if current is None:
             raise HTTPException(404, "Receipt not found")
@@ -807,6 +810,11 @@ async def update_receipt(receipt_id: UUID, payload: ReceiptUpdate, actor: dict =
         if current.get("hst_rate_bps") is not None and "line_items" not in changes:
             raise HTTPException(422, "Edit the business items and HST rate to change this total")
         tax = changes.get("hst_amount", current.get("hst_amount"))
+        if "business_subtotal" in changes:
+            if current.get("line_items"):
+                raise HTTPException(422, "Adjust the selected items to change their subtotal")
+            subtotal = Decimal(str(changes["business_subtotal"]))
+            changes["amount"] = float((subtotal + Decimal(str(tax or 0))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         total = changes.get("amount", current.get("amount"))
         if tax is not None and total is not None and tax > total:
             raise HTTPException(422, "HST cannot exceed the receipt total")

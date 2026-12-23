@@ -28,7 +28,7 @@
 - L29 `create_user` `router.post('/configuration/users', status_code=status.HTTP_201_CREATED)`
 - L40 `update_user` `router.patch('/configuration/users/{user_id}')`
 - L52 `delete_user` `router.delete('/configuration/users/{user_id}')`
-- L64 `list_roles` `router.get('/configuration/roles')`
+- `list_roles` shows effective read permissions via `router.get('/configuration/roles')`
 - L69 `create_role` `router.post('/configuration/roles', status_code=status.HTTP_201_CREATED)`
 - L81 `update_role` `router.patch('/configuration/roles/{role_id}')`
 - L93 `audit_logs` `router.get('/audit-logs')`
@@ -49,7 +49,7 @@ Itemized uploads, drafts and edits support hst_override.
 
 - L49 `_normalize_upload_mime`
 - L75 `_activity_filter`
-- L81 `ReceiptUpdate`
+- `ReceiptUpdate` accepts a business_subtotal for non-itemized amounts and derives the total with HST.
 - L96 `_create_single_preview_job`
 - L137 `preview_receipt_ocr` `router.post('/preview', status_code=202)`
 - L167 `preview_receipt_ocr_batch` `router.post('/preview/batch', status_code=202)` `router.post('/preview-batch', status_code=202)`

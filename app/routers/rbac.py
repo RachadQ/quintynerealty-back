@@ -6,7 +6,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.audit import write_audit
 from app.database import get_database
-from app.models import RoleCreate, RoleUpdate, UserCreate, UserUpdate, serialize, user_document, utcnow
+from app.models import ROLE_PERMISSIONS, RoleCreate, RoleUpdate, UserCreate, UserUpdate, serialize, user_document, utcnow
 from app.security import get_current_user, require_permission, user_permissions
 
 router = APIRouter(tags=["rbac"])
@@ -62,7 +62,11 @@ async def delete_user(user_id: UUID, actor: dict = Depends(require_permission("C
 
 @router.get("/configuration/roles")
 async def list_roles(_: dict = Depends(require_permission("CONFIG_ROLES_READ"))):
-    return [serialize(item) async for item in get_database().roles.find({}).sort("name", 1)]
+    roles = []
+    async for role in get_database().roles.find({}).sort("name", 1):
+        role["permissions"] = sorted(ROLE_PERMISSIONS.intersection(role.get("permissions", [])))
+        roles.append(serialize(role))
+    return roles
 
 
 @router.post("/configuration/roles", status_code=status.HTTP_201_CREATED)

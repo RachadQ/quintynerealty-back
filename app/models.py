@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal, get_args
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, EmailStr, Field
@@ -24,15 +24,19 @@ class UserUpdate(BaseModel):
     role_ids: list[UUID] | None = None
 
 
+RolePermission = Literal["CONFIG_USERS_READ", "CONFIG_ROLES_READ", "AUDIT_LOG_READ", "RECEIPTS_READ"]
+ROLE_PERMISSIONS = frozenset(get_args(RolePermission))
+
+
 class RoleCreate(BaseModel):
     code: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,63}$")
     name: str = Field(min_length=1, max_length=100)
-    permissions: list[str] = Field(default_factory=list)
+    permissions: list[RolePermission] = Field(default_factory=list)
 
 
 class RoleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
-    permissions: list[str] | None = None
+    permissions: list[RolePermission] | None = None
     is_active: bool | None = None
 
 

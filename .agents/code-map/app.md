@@ -23,7 +23,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L53 `get_database`
 - L59 `database_is_available`
 - L63 `remove_login_history`
-- L71 `ensure_indexes`
+- `ensure_indexes` calls `ensure_employee_role` to create the read-only Employee role if absent.
 
 ## `app/main.py`
 
@@ -38,7 +38,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L8 `utcnow`
 - L12 `UserCreate`
 - L20 `UserUpdate`
-- L27 `RoleCreate`
+- `RoleCreate` and RoleUpdate accept only read grants defined by RolePermission.
 - L33 `RoleUpdate`
 - L39 `user_document`
 - L56 `serialize`
@@ -49,7 +49,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L31 `set_auth_cookies`
 - L40 `clear_auth_cookies`
 - L45 `get_current_user`
-- L79 `user_permissions`
+- `user_permissions` filters role grants through ROLE_PERMISSIONS. Only super admins can write business or configuration data.
 - L90 `require_permission`
 - L99 `csrf_protect`
 - L113 `RateLimiter`

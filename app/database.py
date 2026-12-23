@@ -1,11 +1,13 @@
 from contextlib import suppress
 from typing import Any
+from uuid import uuid4
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from pymongo.errors import OperationFailure
 
 from app.config import get_settings
+from app.models import utcnow
 from app.services.receipt_categories import ensure_categories
 
 _client: AsyncIOMotorClient[Any] | None = None
@@ -69,6 +71,21 @@ async def remove_login_history(db: AsyncIOMotorDatabase[Any]) -> None:
     await db.users.update_many({}, {"$unset": {"last_login_at": "", "last_activity_at": ""}})
 
 
+async def ensure_employee_role(db: AsyncIOMotorDatabase[Any]) -> None:
+    now = utcnow()
+    result = await db.roles.update_one({"code": "EMPLOYEE"}, {"$setOnInsert": {
+        "_id": uuid4(), "name": "Employee", "permissions": ["RECEIPTS_READ"],
+        "is_active": True, "is_system_role": True, "created_by": None,
+        "created_at": now, "updated_at": now,
+    }}, upsert=True)
+    if result.upserted_id is not None:
+        await db.audit_logs.insert_one({
+            "action": "ROLE_CREATED", "actor_id": None, "resource": "role",
+            "resource_id": str(result.upserted_id), "changes": {},
+            "metadata": {"code": "EMPLOYEE"}, "created_at": now,
+        })
+
+
 async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await db.users.create_indexes([
         IndexModel([("email", ASCENDING)], unique=True),
@@ -82,6 +99,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await remove_login_history(db)
     await db.onedrive_callbacks.create_index("expires_at", expireAfterSeconds=0)
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
+    await ensure_employee_role(db)
     await ensure_categories(db)
     await db.receipts.create_indexes([
         IndexModel([("deleted_at", ASCENDING), ("document_type", ASCENDING), ("updated_at", DESCENDING)]),

@@ -11,6 +11,7 @@ from fastapi import Cookie, Depends, Header, HTTPException, Request, Response, s
 
 from app.config import get_settings
 from app.database import get_database
+from app.models import ROLE_PERMISSIONS
 
 AUTH_COOKIE_NAME = "access_token"
 CSRF_COOKIE_NAME = "csrf_token"
@@ -84,13 +85,17 @@ async def user_permissions(user: dict) -> set[str]:
     permissions: set[str] = set()
     async for role in cursor:
         permissions.update(role.get("permissions", []))
-    return permissions
+    # Ignore legacy write grants and wildcards even before a role is edited.
+    return permissions.intersection(ROLE_PERMISSIONS)
 
 
 def require_permission(permission: str) -> Callable:
-    async def dependency(user: dict = Depends(get_current_user)) -> dict:
-        permissions = await user_permissions(user)
-        if "*" not in permissions and permission not in permissions:
+    async def dependency(request: Request, user: dict = Depends(get_current_user)) -> dict:
+        if user.get("is_super_admin"):
+            return user
+        if request.method not in {"GET", "HEAD"} or permission not in ROLE_PERMISSIONS:
+            raise HTTPException(status_code=403, detail="Super administrator access required")
+        if permission not in await user_permissions(user):
             raise HTTPException(status_code=403, detail="Insufficient permission")
         return user
     return dependency
