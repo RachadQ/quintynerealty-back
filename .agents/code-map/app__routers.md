@@ -70,7 +70,7 @@ Itemized uploads, drafts and edits support hst_override.
 - L353 `_business_subtotal`
 - L360 `_receipt_filename`
 - L373 `PreviewUpload`
-- L379 `upload_receipt` `router.post('', status_code=201)`
+- `upload_receipt` accepts a file or explicit manual_entry=true without file storage via `router.post('', status_code=201)`
 - L501 `upload_receipt_from_preview` `router.post('/from-preview/{job_id}', status_code=201)`
 - L558 `list_receipts` `router.get('')`
 - L586 `_resolve_local_file`

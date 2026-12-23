@@ -455,7 +455,8 @@ class PreviewUpload(UploadFile):
 
 @router.post("", status_code=201)
 async def upload_receipt(
-    file: UploadFile = File(...), category: str = Form("other"), document_type: str = Form("receipt"),
+    file: UploadFile | None = File(None), manual_entry: bool = Form(False),
+    category: str = Form("other"), document_type: str = Form("receipt"),
     transaction_type: str = Form("expense"), incurred_at: date = Form(default_factory=date.today),
     amount: float | None = Form(None, ge=0, allow_inf_nan=False), vendor: str | None = Form(None), currency: str = Form("CAD"),
     source_currency: str | None = Form(None, pattern=r"^(?:[A-Z]{3}|Other)$"),
@@ -487,23 +488,32 @@ async def upload_receipt(
             raise HTTPException(422, "Vehicle not found")
     if fuel_litres is not None and (vehicle_id is None or category != "gas"):
         raise HTTPException(422, "Fuel litres require a vehicle and gas category")
-    content = await file.read(settings.max_upload_bytes + 1)
-    if len(content) > settings.max_upload_bytes:
-        raise HTTPException(413, "File is larger than the configured upload limit")
-    mime_type = _normalize_upload_mime(file.content_type, file.filename, content)
-    if mime_type not in ALLOWED_TYPES:
-        raise HTTPException(415, "Upload a JPEG, PNG, WebP, or PDF file")
-    ocr_text = ocr_text_override.strip() if ocr_text_override is not None else ""
-    if ocr_text_override is None and (mime_type.startswith("image/") or mime_type == "application/pdf"):
-        try:
-            ocr_text = await asyncio.to_thread(extract_text, content)
-        except Exception:
-            ocr_text = ""
-    detected_amount = suggested_total(ocr_text) if purchase_kind != "invoice" else None
-    saved_vendor = (vendor or "").strip() or suggested_vendor(ocr_text)
-    filename = _receipt_filename(saved_vendor, category, incurred_at, mime_type, file.filename or "")
-    recorded_amount = amount if amount is not None else detected_amount
-    recorded_hst = hst_amount if hst_amount is not None else (None if hst_reviewed else suggested_hst(ocr_text))
+    if manual_entry != (file is None):
+        raise HTTPException(422, "Attach a receipt or select manual entry")
+    saved_vendor = (vendor or "").strip() or None
+    content = b""
+    filename = mime_type = None
+    ocr_text = ""
+    recorded_amount, recorded_hst = amount, hst_amount
+    if file is not None:
+        content = await file.read(settings.max_upload_bytes + 1)
+        if len(content) > settings.max_upload_bytes:
+            raise HTTPException(413, "File is larger than the configured upload limit")
+        mime_type = _normalize_upload_mime(file.content_type, file.filename, content)
+        if mime_type not in ALLOWED_TYPES:
+            raise HTTPException(415, "Upload a JPEG, PNG, WebP, or PDF file")
+        ocr_text = ocr_text_override.strip() if ocr_text_override is not None else ""
+        if ocr_text_override is None and (mime_type.startswith("image/") or mime_type == "application/pdf"):
+            try:
+                ocr_text = await asyncio.to_thread(extract_text, content)
+            except Exception:
+                ocr_text = ""
+        if amount is None and purchase_kind != "invoice":
+            recorded_amount = suggested_total(ocr_text)
+        if hst_amount is None and not hst_reviewed:
+            recorded_hst = suggested_hst(ocr_text)
+        saved_vendor = saved_vendor or suggested_vendor(ocr_text)
+        filename = _receipt_filename(saved_vendor, category, incurred_at, mime_type, file.filename or "")
     reviewed_items = None
     if line_items is not None:
         try:
@@ -525,19 +535,21 @@ async def upload_receipt(
             raise HTTPException(422, str(exc)) from None
     if recorded_hst is not None and recorded_amount is not None and recorded_hst > recorded_amount:
         raise HTTPException(422, "HST cannot exceed the business total")
+    if manual_entry and recorded_amount is None:
+        raise HTTPException(422, "Enter a total or add receipt items")
     year = str(incurred_at.year)
     drive_data: dict[str, str] = {}
     staged = file.job if isinstance(file, PreviewUpload) and file.job.get("temporary") else None
     receipt_id = staged["_id"] if staged else uuid4()
-    storage_provider = "gridfs"
-    if not staged and await onedrive.connected():
+    storage_provider = "manual" if manual_entry else "gridfs"
+    if not manual_entry and not staged and await onedrive.connected():
         try:
             drive_data = await receipt_sync.send(receipt_id, content, filename, mime_type, incurred_at, category)
             storage_provider = "onedrive"
         except Exception as exc:
             logging.getLogger(__name__).warning("OneDrive upload deferred (%s)", type(exc).__name__)
     queue = {}
-    if storage_provider != "onedrive":
+    if storage_provider == "gridfs":
         queue = {"named_receipt": True, "onedrive_pending": True, "sync_after": utcnow()}
         if staged:
             queue["temporary"] = staged["temporary"]
@@ -576,7 +588,7 @@ async def upload_receipt(
         "updated_at": now, "deleted_at": None,
     }
     await get_database().receipts.insert_one(document)
-    await write_audit("RECEIPT_UPLOADED", actor["_id"], document_type, document["_id"])
+    await write_audit("RECEIPT_CREATED" if manual_entry else "RECEIPT_UPLOADED", actor["_id"], document_type, document["_id"])
     if staged:
         # Commit the durable outbox before moving the cloud file. A failed move is retryable.
         with suppress(Exception):
@@ -628,7 +640,7 @@ async def upload_receipt_from_preview(
         )
         upload.job = job
         saved = await upload_receipt(
-            file=upload, category=category, document_type=document_type,
+            file=upload, manual_entry=False, category=category, document_type=document_type,
             transaction_type=transaction_type, incurred_at=incurred_at, amount=amount,
             vendor=vendor, memo=memo, currency=currency,
             source_currency=source_currency, source_total=source_total,
@@ -707,6 +719,8 @@ async def download_receipt_file(receipt_id: UUID, _: dict = Depends(require_perm
     document = await get_database().receipts.find_one({"_id": receipt_id, "document_type": "receipt", "deleted_at": None})
     if document is None:
         raise HTTPException(404, "Document not found")
+    if document.get("storage_provider") == "manual":
+        raise HTTPException(404, "Manual entry has no attached file")
     if document.get("onedrive_pending"):
         try:
             content = await receipt_sync.read_file(receipt_id)
