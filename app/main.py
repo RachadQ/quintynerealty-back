@@ -4,7 +4,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
@@ -61,7 +61,7 @@ app.add_middleware(SessionMiddleware, secret_key=settings.session_secret, https_
                    same_site=settings.auth_cookie_samesite)
 app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True,
                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-                   allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID"])
+                   allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID", "X-Upload-Filename"])
 
 rate_limiter = RateLimiter()
 
@@ -81,9 +81,15 @@ async def security_headers(request: Request, call_next):
     try:
         await rate_limiter(request)
         await csrf_protect(request)
+    except HTTPException as exc:
+        # Middleware runs outside the router's HTTPException handler. The request
+        # has not reached any handler, so a rejected CSRF check is safe to retry.
+        detail = {"detail": exc.detail}
+        if exc.status_code == 403 and exc.detail == "CSRF validation failed":
+            detail["code"] = "CSRF_INVALID"
+        response = JSONResponse(status_code=exc.status_code, content=detail, headers=exc.headers)
+    else:
         response = await call_next(request)
-    except Exception:
-        raise
     headers = {
         "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer", "Permissions-Policy": "camera=(), microphone=(), geolocation=()",

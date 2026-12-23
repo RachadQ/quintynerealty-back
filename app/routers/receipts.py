@@ -8,9 +8,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from gridfs.errors import CorruptGridFile, NoFile
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
@@ -137,6 +138,7 @@ async def _create_single_preview_job(
 
 @router.post("/preview", status_code=202)
 async def preview_receipt_ocr(
+    request: Request,
     file: UploadFile | None = File(None),
     files: list[UploadFile] | None = File(None),
     document_type: str = Form("receipt"),
@@ -147,6 +149,21 @@ async def preview_receipt_ocr(
         raise HTTPException(422, "Document type must be receipt")
 
     upload_list: list[UploadFile] = []
+    # Browsers can post a PDF directly. Retain multipart for images and existing clients.
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/pdf":
+        buffer = BytesIO()
+        async for chunk in request.stream():
+            if buffer.tell() + len(chunk) > settings.max_upload_bytes:
+                raise HTTPException(413, "PDF exceeds the configured upload limit")
+            buffer.write(chunk)
+        size = buffer.tell()
+        buffer.seek(0)
+        if not buffer.read(1024).lstrip().startswith(b"%PDF-"):
+            raise HTTPException(415, "Select a valid PDF file")
+        buffer.seek(0)
+        filename = unquote(request.headers.get("x-upload-filename", "")) or "receipt.pdf"
+        upload_list.append(UploadFile(file=buffer, size=size, filename=filename,
+                                      headers=Headers({"content-type": "application/pdf"})))
     if files:
         upload_list.extend(files)
     if file:

@@ -69,14 +69,14 @@ async def bootstrap(request: Request, user: dict = Depends(get_current_user)):
 @router.get("/csrf")
 async def csrf_token(request: Request, response: Response, user: dict = Depends(get_current_user)):
     if settings.dev_auth_bypass:
-        return {"csrf_token": "", "dev_auth_bypass": True}
+        return {"csrf_token": "", "user_id": str(user["_id"]), "dev_auth_bypass": True}
     csrf = request.cookies.get(CSRF_COOKIE_NAME)
     if not csrf:
         token = request.cookies.get("access_token")
         if not token:
             raise HTTPException(status_code=401, detail="Cookie session required")
         csrf = set_auth_cookies(response, token)
-    return {"csrf_token": csrf}
+    return {"csrf_token": csrf, "user_id": str(user["_id"])}
 
 
 @router.post("/heartbeat")

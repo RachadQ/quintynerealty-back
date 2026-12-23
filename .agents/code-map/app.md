@@ -29,7 +29,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 
 - L32 `lifespan`
 - L70 `database_unavailable_handler`
-- L78 `security_headers`
+- `security_headers` returns pre-handler CSRF_INVALID and rate limit errors as JSON with their original HTTP status.
 - L109 `root`
 - L114 `health`
 

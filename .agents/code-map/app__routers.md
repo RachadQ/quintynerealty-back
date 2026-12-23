@@ -6,7 +6,7 @@
 - L25 `google_config` `router.get('/google/config')`
 - L30 `google_login` `router.post('/google')`
 - L61 `bootstrap` `router.get('/bootstrap')`
-- L70 `csrf_token` `router.get('/csrf')`
+- `csrf_token` includes the authenticated user ID for same-account retry checks via `router.get('/csrf')`
 - L83 `heartbeat` `router.post('/heartbeat')`
 - L92 `logout` `router.post('/logout')`
 
@@ -52,7 +52,7 @@ Itemized uploads, drafts and edits support hst_override.
 - Employees can enter new receipts and manage their own unsaved previews. Category management and saved edits require a super admin.
 - `ReceiptUpdate` accepts a business_subtotal for non-itemized amounts and derives the total with HST.
 - L96 `_create_single_preview_job`
-- L137 `preview_receipt_ocr` `router.post('/preview', status_code=202)`
+- `preview_receipt_ocr` accepts bounded application/pdf bodies with X-Upload-Filename or multipart uploads via `router.post('/preview', status_code=202)`
 - L167 `preview_receipt_ocr_batch` `router.post('/preview/batch', status_code=202)` `router.post('/preview-batch', status_code=202)`
 - L188 `_preview_status`
 - `reextract_preview` POST /preview/{job_id}/re-extract queues an owned completed or failed preview.
