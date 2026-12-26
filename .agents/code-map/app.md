@@ -58,3 +58,4 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 
 main.py registers cleaning_router. models.py RolePermission includes CLEANING_SUBMIT and CLEANING_REVIEW.
 main.py registers inventory_router for Airbnb supply requests.
+ensure_indexes calls ensure_room_types to index active custom names and retain legacy room type identities.

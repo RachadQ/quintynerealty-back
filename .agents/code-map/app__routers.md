@@ -149,3 +149,5 @@ upload_photo accepts optional owner-scoped reference job IDs and checks the prio
 /airbnb/inventory-requests supports list_requests and request_item with cleaning permissions. Super admins use fulfill_request to mark supplies delivered.
 room_photo checks the same permissions for originals and ?thumbnail=true. upload_photo caches the JPEG thumbnail in cleaning_photos, with lazy backfill for older records.
 GET and POST /cleaning/room-types (room_types, add_room_type) list and immediately register shared custom names for super admins independently of house saves.
+Super admins rename_room_type or delete_room_type via PATCH or DELETE /cleaning/room-types?current=... . include_defaults=true lists editable system labels. POST can restore a retired default without changing room links.
+create_house and edit_house accept optional owner and job UUIDs for retry-safe background saves. save_token binds the operation to the authenticated admin.

@@ -6,7 +6,7 @@ from uuid import UUID, uuid4, uuid5
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from fastapi.concurrency import run_in_threadpool
-from app.services import cleaning_photos, onedrive
+from app.services import cleaning_photos, onedrive, room_types as catalog
 from app.config import get_settings
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -83,44 +83,99 @@ async def check(user, *grants):
 
 
 @router.get("/room-types")
-async def room_types(user=Depends(get_current_user)):
+async def room_types(user=Depends(get_current_user), include_defaults: bool = False):
     await check(user)
-    rows = get_database().cleaning_room_types.find({}, {"name": 1}).sort("_id", 1)
-    return [row["name"] async for row in rows]
+    rows = get_database().cleaning_room_types.find({"deleted_at": None}).sort("key", 1)
+    defaults = dict.fromkeys(catalog.DEFAULT_LABELS)
+    names = []
+    async for row in rows:
+        if row.get("system"):
+            defaults[row["_id"]] = row["name"]
+        else:
+            names.append(row["name"])
+    return {"defaults": defaults, "names": names} if include_defaults else names
 
 
 @router.post("/room-types")
 async def add_room_type(data: RoomTypeInput, user=Depends(get_current_user)):
     await check(user)
     name = Room.normalize_kind(data.name)
-    if name in {"other", "bedroom", "washroom"}:
-        return {"name": name}
-    key = name.casefold()
-    # Use the unique MongoDB key so concurrent additions and retries agree.
-    collection = get_database().cleaning_room_types
-    previous = await collection.find_one_and_update(
-        {"_id": key},
-        {"$setOnInsert": {"name": name, "created_by": user["_id"], "created_at": utcnow()}},
-        upsert=True, return_document=ReturnDocument.BEFORE)
-    if previous:
-        return {"name": previous["name"]}
-    await write_audit("ROOM_TYPE_CREATED", user["_id"], "cleaning_room_type", key)
-    return {"name": name}
+    if name in catalog.BUILT_INS:
+        row, restored = await catalog.restore_default(get_database(), name, user["_id"])
+        if restored:
+            await write_audit("ROOM_TYPE_RESTORED", user["_id"], "cleaning_room_type", name)
+        return {"name": name, "label": row["name"]}
+    row, created = await catalog.create(get_database(), name, user["_id"])
+    if row.get("system"):
+        return {"name": row["_id"], "label": row["name"]}
+    if created:
+        await write_audit("ROOM_TYPE_CREATED", user["_id"], "cleaning_room_type", row["_id"])
+    return {"name": row["name"]}
+
+
+@router.patch("/room-types")
+async def rename_room_type(current: RoomKind, data: RoomTypeInput, user=Depends(get_current_user)):
+    await check(user)
+    name = " ".join(data.name.split())
+    row = await catalog.change(get_database(), Room.normalize_kind(current), name, user["_id"])
+    await write_audit("ROOM_TYPE_RENAMED", user["_id"], "cleaning_room_type", row["_id"],
+                      changes={"from": current, "to": name})
+    return {"name": row["_id"], "label": row["name"]} if row.get("system") else {"name": row["name"]}
+
+
+@router.delete("/room-types")
+async def delete_room_type(current: RoomKind, user=Depends(get_current_user)):
+    await check(user)
+    row = await catalog.change(get_database(), Room.normalize_kind(current), None, user["_id"])
+    await write_audit("ROOM_TYPE_DELETED", user["_id"], "cleaning_room_type", row["_id"],
+                      metadata={"name": row["name"]})
+    return {"name": row["_id"], "label": None} if row.get("system") else {"name": "other"}
+
+
+def save_token(user, job, owner):
+    if not job:
+        return None
+    if owner != user["_id"]:
+        raise HTTPException(403, "Sign in with the account that queued this house.")
+    return uuid5(owner, f"house-save/{job}")
+
+
+async def house_result(db, house):
+    result = serialize(house)
+    result.pop("_save_job", None)
+    await catalog.resolve_rooms(db, [result])
+    return result
 
 
 @router.get("/houses")
 async def houses(user=Depends(get_current_user)):
     await check(user, "CLEANING_SUBMIT", "CLEANING_REVIEW")
-    return [serialize(h) async for h in get_database().cleaning_houses.find().sort("name", 1)]
+    db = get_database()
+    items = [serialize(h) async for h in db.cleaning_houses.find({}, {"_save_job": 0}).sort("name", 1)]
+    await catalog.resolve_rooms(db, items)
+    return items
 
 
 @router.post("/houses")
-async def create_house(data: House, user=Depends(get_current_user)):
+async def create_house(data: House, user=Depends(get_current_user),
+                       job: UUID | None = None, owner: UUID | None = None):
     await check(user)
-    house = dict(_id=uuid4(), **data.model_dump())
-    await get_database().cleaning_houses.insert_one(house)
+    db = get_database()
+    token = save_token(user, job, owner)
+    house = dict(_id=token or uuid4(), **data.model_dump())
+    if token:
+        house["_save_job"] = token
+    await catalog.bind_rooms(db, house["rooms"])
+    try:
+        await db.cleaning_houses.insert_one(house)
+    except DuplicateKeyError:
+        if token:
+            existing = await db.cleaning_houses.find_one({"_id": token, "_save_job": token})
+            if existing:
+                return await house_result(db, existing)
+        raise HTTPException(409, "House already saved and changed. Refresh to review it.") from None
     await write_audit("HOUSE_CREATED", user["_id"], "cleaning_house", house["_id"])
-    return serialize(house)
+    return await house_result(db, house)
 
 
 def checklist_snapshot(house):
@@ -128,12 +183,16 @@ def checklist_snapshot(house):
 
 
 @router.patch("/houses/{house_id}")
-async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_user)):
+async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_user),
+                     job: UUID | None = None, owner: UUID | None = None):
     await check(user)
     db = get_database()
     house = await db.cleaning_houses.find_one({"_id": house_id})
     if not house:
         raise HTTPException(404, "House not found.")
+    token = save_token(user, job, owner)
+    if token and house.get("_save_job") == token:
+        return await house_result(db, house)
     conflict = "House changed. Refresh and reopen it before editing."
     if house.get("revision", 0) != data.revision:
         raise HTTPException(409, conflict)
@@ -141,6 +200,8 @@ async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_u
     if len(data.rooms) < len(house["rooms"]):
         raise HTTPException(422, "Saved rooms cannot be removed.")
     changes = data.model_dump()
+    changes["_save_job"] = token
+    await catalog.bind_rooms(db, changes["rooms"])
     changes["revision"] += 1
     for i, room in enumerate(house["rooms"]):
         if room.get("photo"):
@@ -154,9 +215,13 @@ async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_u
         {"_id": house_id, "revision": house.get("revision"), "rooms": house["rooms"]},
         {"$set": changes}, return_document=ReturnDocument.AFTER)
     if not updated:
+        if token:
+            saved = await db.cleaning_houses.find_one({"_id": house_id, "_save_job": token})
+            if saved:
+                return await house_result(db, saved)
         raise HTTPException(409, conflict)
     await write_audit("HOUSE_UPDATED", user["_id"], "cleaning_house", house_id)
-    return serialize(updated)
+    return await house_result(db, updated)
 
 
 @router.post("/houses/{house_id}/visits")
@@ -182,6 +247,7 @@ async def submit(house_id: UUID, data: Visit, user=Depends(get_current_user)):
         if not photo:
             raise HTTPException(422, "Photo does not match this room and visit.")
         photos[str(index)] = str(photo_id)
+    await catalog.resolve_rooms(db, [house])
     visit = dict(checklist=checklist_snapshot(house), photos=photos, _id=data.id, house_id=house_id, cleaner_id=user["_id"],
                  cleaner=user["full_name"], submitted_at=utcnow())
     try:

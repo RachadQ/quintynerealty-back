@@ -9,6 +9,7 @@ from pymongo.errors import OperationFailure
 from app.config import get_settings
 from app.models import utcnow
 from app.services.receipt_categories import ensure_categories
+from app.services.room_types import ensure_room_types
 
 _client: AsyncIOMotorClient[Any] | None = None
 _database: AsyncIOMotorDatabase[Any] | None = None
@@ -101,6 +102,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
     await ensure_employee_role(db)
     await ensure_categories(db)
+    await ensure_room_types(db)
     await db.receipts.create_indexes([
         IndexModel([("created_by", ASCENDING), ("deleted_at", ASCENDING), ("document_type", ASCENDING),
                     ("incurred_at", DESCENDING)]),

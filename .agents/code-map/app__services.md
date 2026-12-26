@@ -140,3 +140,7 @@ business_totals accepts optional manual business HST.
 
 ## app/services/cleaning_photos.py
 prepare makes a metadata-free 192px JPEG thumbnail and identifies the original format. Original bytes go to OneDrive. folders groups uploads by house and room.
+
+## app/services/room_types.py
+ensure_room_types registers legacy names. create and change handle unique active names and soft deletion. bind_rooms and resolve_rooms map current labels to stable references without updating historical visits.
+DEFAULT_LABELS seeds stable built-in codes. change edits or retires their display labels and restore_default makes them available again.
