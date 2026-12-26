@@ -14,6 +14,8 @@
 
 ## `app/services/ocr.py`
 
+_restore_faint_print checks local ink contrast after resizing and applies OpenCV CLAHE only to faint OCR working copies before PaddleOCR or RapidOCR.
+
 hst_breakdown checks printed HST bases and rates against the subtotal and total.
 
 - L24 `_get_rapid_engine`

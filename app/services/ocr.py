@@ -152,6 +152,23 @@ def warm_ocr_engine() -> None:
                 logger.warning("[OCR-STEP] RapidOCR warm-up failed: %s", exc)
 
 
+def _restore_faint_print(image: Image.Image) -> Image.Image:
+    """Enhance a low-contrast OCR working copy without touching the upload."""
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(image.convert("L"))
+    # Compare dark strokes with the surrounding paper rather than the entire
+    # page so a lighting gradient does not mask faint ink. Ignore flat pages.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+    strokes = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    noise, ink = np.percentile(strokes, [60, 99.5])
+    if not 5 <= ink - noise <= 65:
+        return image
+    enhanced = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    return Image.fromarray(enhanced).convert("RGB")
+
+
 def extract_document(content: bytes) -> dict[str, str | float | None]:
     if content.startswith(b"%PDF-"):
         return read_pdf(content, extract_document)
@@ -167,6 +184,11 @@ def extract_document(content: bytes) -> dict[str, str | float | None]:
         new_size = (int(image.size[0] * ratio), int(image.size[1] * ratio))
         image = image.resize(new_size, Image.Resampling.BILINEAR)
         logger.info("[OCR-STEP] Downscaled image for rapid inference to %sx%s", image.size[0], image.size[1])
+
+    try:
+        image = _restore_faint_print(image)
+    except Exception:
+        logger.warning("[OCR-STEP] Print enhancement unavailable; using original image")
 
     settings = get_settings()
     with _engine_lock:
