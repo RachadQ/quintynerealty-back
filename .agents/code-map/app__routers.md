@@ -142,7 +142,7 @@ ProductInput and the /vending-machines/products endpoints manage pricing assumpt
 House.validate_links checks bedroom links. upload_photo saves OneDrive references or visit photos. room_photo checks access before download.
 Room.floor is an optional floor label stored with each room and included in visit snapshots.
 Room.normalize_kind accepts custom room types and preserves built-in codes for bedroom and washroom links.
-ChecklistTask accepts plain text or a TaskGroup with a title and ordered items. House.shared_tasks applies to each room. Room.type_task_count marks the matching prefix validated across rooms of the same type. validate_checklists counts shared and local tasks together. checklist_snapshot preserves both for review.
+ChecklistTask accepts plain text or a TaskGroup with a title and ordered items. House.general_tasks is captured once per ticket and can be used without rooms. House.shared_tasks applies to each room. Room.type_task_count marks the matching prefix validated across rooms of the same type. validate_checklists counts shared and local tasks together. checklist_snapshot preserves both for review.
 upload_photo accepts optional owner-scoped reference job IDs and checks the prior photo to avoid stale replacements on retries.
 
 ## app/routers/inventory_requests.py

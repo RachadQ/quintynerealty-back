@@ -43,4 +43,5 @@ def task_count(house):
         return sum(1 if isinstance(task, str) else len(task["items"]) for task in tasks)
 
     shared = count(house.get("shared_tasks", []))
-    return sum(shared + count(room["tasks"]) for room in house["rooms"])
+    general = count(house.get("general_tasks", []))
+    return general + sum(shared + count(room["tasks"]) for room in house["rooms"])

@@ -58,6 +58,7 @@ class Room(BaseModel):
 
 
 class House(BaseModel):
+    general_tasks: list[ChecklistTask] = Field(default_factory=list, max_length=50)
     shared_tasks: list[ChecklistTask] = Field(default_factory=list, max_length=50)
     name: Name
     rooms: list[Room] = Field(default_factory=list, max_length=40)
@@ -204,7 +205,8 @@ async def create_house(data: House, user=Depends(get_current_user),
 
 
 def checklist_snapshot(house):
-    return {"name": house["name"], "rooms": house["rooms"], "shared_tasks": house.get("shared_tasks", [])}
+    return {"name": house["name"], "rooms": house["rooms"], "shared_tasks": house.get("shared_tasks", []),
+            "general_tasks": house.get("general_tasks", [])}
 
 
 @router.patch("/houses/{house_id}")
@@ -225,6 +227,10 @@ async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_u
     if len(data.rooms) < len(house["rooms"]):
         raise HTTPException(422, "Saved rooms cannot be removed.")
     changes = data.model_dump(exclude={"removed_photos"})
+    if "general_tasks" not in data.model_fields_set:
+        changes["general_tasks"] = house.get("general_tasks", [])
+        if progress.task_count(changes) > 2000:
+            raise HTTPException(422, "A house can have up to 2,000 checkboxes.")
     changes["_save_job"] = token
     await catalog.bind_rooms(db, changes["rooms"])
     changes["revision"] += 1
@@ -303,7 +309,7 @@ async def start_cleaning(house_id: UUID, data: CleaningTeam | None = None, user=
                 raise HTTPException(409, "A selected cleaner already has a ticket at this house.")
             names.extend(eligible[str(uid)] for uid in selected)
         house = await db.cleaning_houses.find_one({"_id": house_id})
-        if not house or not house["rooms"]:
+        if not house or not progress.task_count(house):
             raise HTTPException(404, "No checklist available for this house.")
         await catalog.resolve_rooms(db, [house])
         ticket = dict(house_id=house_id, cleaner_id=user["_id"], members=members, status="in_progress",
