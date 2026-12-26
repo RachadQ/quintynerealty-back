@@ -36,6 +36,8 @@ class Room(BaseModel):
     washroom: int | None = Field(default=None, ge=0)
     name: Name
     tasks: list[Task] = Field(max_length=50)
+    # Keep the complete checklist readable by existing clients and visit snapshots.
+    type_task_count: int = Field(default=0, ge=0, le=50)
 
     @field_validator("kind")
     @classmethod
@@ -56,7 +58,11 @@ class House(BaseModel):
     def validate_checklists(self):
         if self.shared_tasks and not self.rooms:
             raise ValueError("Add a room before adding shared tasks.")
+        by_type = {}
         for room in self.rooms:
+            scoped = room.tasks[:room.type_task_count]
+            if len(scoped) != room.type_task_count or by_type.setdefault(room.kind.casefold(), scoped) != scoped:
+                raise ValueError("Rooms of the same type must have matching type tasks.")
             if not 1 <= len(self.shared_tasks) + len(room.tasks) <= 50:
                 raise ValueError("Each room needs 1 to 50 tasks including shared tasks.")
             target = room.washroom

@@ -115,4 +115,7 @@ async def resolve_rooms(db, houses):
     rows = db.cleaning_room_types.find({"_id": {"$in": ids}, "deleted_at": None})
     labels = {row["_id"]: row["name"] async for row in rows}
     for room, key in pairs:
+        if key not in labels:
+            # Preserve deleted types' tasks locally without sharing them with unrelated rooms.
+            room["type_task_count"] = 0
         room["kind"] = labels.get(key, "other")
