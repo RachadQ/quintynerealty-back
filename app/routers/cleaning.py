@@ -68,6 +68,15 @@ class House(BaseModel):
 
 class HouseEdit(House):
     revision: int = Field(ge=0)
+    removed_photos: list[int] = Field(default_factory=list, max_length=40)
+
+    @model_validator(mode="after")
+    def validate_removed_photos(self):
+        if len(set(self.removed_photos)) != len(self.removed_photos):
+            raise ValueError("A room photo can only be removed once.")
+        if any(index < 0 or index >= len(self.rooms) for index in self.removed_photos):
+            raise ValueError("Room photo does not match this house.")
+        return self
 
 
 class Visit(BaseModel):
@@ -199,12 +208,13 @@ async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_u
     # OneDrive references and visit photos use stable room positions.
     if len(data.rooms) < len(house["rooms"]):
         raise HTTPException(422, "Saved rooms cannot be removed.")
-    changes = data.model_dump()
+    changes = data.model_dump(exclude={"removed_photos"})
     changes["_save_job"] = token
     await catalog.bind_rooms(db, changes["rooms"])
     changes["revision"] += 1
+    removed_photos = set(data.removed_photos)
     for i, room in enumerate(house["rooms"]):
-        if room.get("photo"):
+        if i not in removed_photos and room.get("photo"):
             changes["rooms"][i]["photo"] = room["photo"]
     # Visits created before editable houses used the live template.
     if not data.revision and house["rooms"]:

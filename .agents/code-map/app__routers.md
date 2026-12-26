@@ -138,7 +138,7 @@ ProductInput and the /vending-machines/products endpoints manage pricing assumpt
 - Receipt uploads store CAD and original source_currency/source_total. ReceiptUpdate supports foreign conversion. receipt_summary excludes unconverted purchases.
 
 ## app/routers/cleaning.py
-/cleaning/houses allows super admins to create empty houses and edit_house to update rooms with revision checks. submit requires rooms and snapshots the completed checklist. visits returns the latest 100 completions for CLEANING_REVIEW.
+/cleaning/houses allows super admins to create empty houses and edit_house to update rooms with revision checks. HouseEdit.removed_photos explicitly unlinks selected reference photos. submit requires rooms and snapshots the completed checklist. visits returns the latest 100 completions for CLEANING_REVIEW.
 House.validate_links checks bedroom links. upload_photo saves OneDrive references or visit photos. room_photo checks access before download.
 Room.floor is an optional floor label stored with each room and included in visit snapshots.
 Room.normalize_kind accepts custom room types and preserves built-in codes for bedroom and washroom links.
