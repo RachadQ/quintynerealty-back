@@ -23,7 +23,7 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L53 `get_database`
 - L59 `database_is_available`
 - L63 `remove_login_history`
-- `ensure_indexes` calls `ensure_employee_role` to create the Employee role if absent.
+- `ensure_indexes` calls `ensure_employee_role` to seed Employee and Employee - Cleaner (EMPLOYEE_CLEANER, CLEANING_SUBMIT) via _ensure_system_role without overwriting existing roles.
 
 ## `app/main.py`
 
@@ -58,4 +58,4 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 
 main.py registers cleaning_router. models.py RolePermission includes CLEANING_SUBMIT and CLEANING_REVIEW.
 main.py registers inventory_router for Airbnb supply requests.
-ensure_indexes allows one active cleaning per house and cleaner via a partial unique index. ensure_indexes calls ensure_room_types to index active custom names and retain legacy room type identities.
+ensure_indexes allows one active cleaning per house and team member via partial unique indexes. ensure_indexes calls ensure_room_types to index active custom names and retain legacy room type identities.

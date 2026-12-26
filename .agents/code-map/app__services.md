@@ -146,4 +146,4 @@ ensure_room_types registers legacy names. create and change handle unique active
 resolve_rooms makes tasks local when their type is deleted. DEFAULT_LABELS seeds stable built-in codes. change edits or retires their display labels and restore_default makes them available again.
 
 ## app/services/cleaning_progress.py
-show_times checks admin or owner access. present strips private times and computes checked indexes. task_count counts snapshot items.
+membership matches a creator or teammate. eligible_cleaners lists active users assigned cleaning submission rights. show_times checks admin or owner access. present strips private times and computes checked indexes. task_count counts plain tasks and each nested checklist item in the snapshot.

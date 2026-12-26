@@ -73,9 +73,14 @@ async def remove_login_history(db: AsyncIOMotorDatabase[Any]) -> None:
 
 
 async def ensure_employee_role(db: AsyncIOMotorDatabase[Any]) -> None:
+    await _ensure_system_role(db, "EMPLOYEE", "Employee", "RECEIPTS_READ")
+    await _ensure_system_role(db, "EMPLOYEE_CLEANER", "Employee - Cleaner", "CLEANING_SUBMIT")
+
+
+async def _ensure_system_role(db: AsyncIOMotorDatabase[Any], code: str, name: str, permission: str) -> None:
     now = utcnow()
-    result = await db.roles.update_one({"code": "EMPLOYEE"}, {"$setOnInsert": {
-        "_id": uuid4(), "name": "Employee", "permissions": ["RECEIPTS_READ"],
+    result = await db.roles.update_one({"code": code}, {"$setOnInsert": {
+        "_id": uuid4(), "name": name, "permissions": [permission],
         "is_active": True, "is_system_role": True, "created_by": None,
         "created_at": now, "updated_at": now,
     }}, upsert=True)
@@ -83,7 +88,7 @@ async def ensure_employee_role(db: AsyncIOMotorDatabase[Any]) -> None:
         await db.audit_logs.insert_one({
             "action": "ROLE_CREATED", "actor_id": None, "resource": "role",
             "resource_id": str(result.upserted_id), "changes": {},
-            "metadata": {"code": "EMPLOYEE"}, "created_at": now,
+            "metadata": {"code": code}, "created_at": now,
         })
 
 
@@ -106,6 +111,8 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await db.cleaning_visits.create_indexes([
         IndexModel([("cleaner_id", ASCENDING), ("house_id", ASCENDING)], unique=True,
                    partialFilterExpression={"status": "in_progress"}),
+        IndexModel([("members", ASCENDING), ("house_id", ASCENDING)], unique=True,
+                   partialFilterExpression={"status": "in_progress", "members": {"$exists": True}}),
         IndexModel([("status", ASCENDING), ("started_at", -1)]),
         IndexModel([("submitted_at", -1)]),
     ])

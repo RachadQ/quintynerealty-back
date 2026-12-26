@@ -26,6 +26,14 @@ Task = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 RoomKind = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 
 
+class TaskGroup(BaseModel):
+    title: Task
+    items: list[Task] = Field(min_length=1, max_length=50)
+
+
+ChecklistTask = Task | TaskGroup
+
+
 class RoomTypeInput(BaseModel):
     name: RoomKind
 
@@ -35,7 +43,7 @@ class Room(BaseModel):
     kind: RoomKind = "other"
     washroom: int | None = Field(default=None, ge=0)
     name: Name
-    tasks: list[Task] = Field(max_length=50)
+    tasks: list[ChecklistTask] = Field(max_length=50)
     # Keep the complete checklist readable by existing clients and visit snapshots.
     type_task_count: int = Field(default=0, ge=0, le=50)
 
@@ -50,7 +58,7 @@ class Room(BaseModel):
 
 
 class House(BaseModel):
-    shared_tasks: list[Task] = Field(default_factory=list, max_length=50)
+    shared_tasks: list[ChecklistTask] = Field(default_factory=list, max_length=50)
     name: Name
     rooms: list[Room] = Field(default_factory=list, max_length=40)
 
@@ -58,6 +66,8 @@ class House(BaseModel):
     def validate_checklists(self):
         if self.shared_tasks and not self.rooms:
             raise ValueError("Add a room before adding shared tasks.")
+        if progress.task_count(self.model_dump()) > 2000:
+            raise ValueError("A house can have up to 2,000 checkboxes across all rooms.")
         by_type = {}
         for room in self.rooms:
             scoped = room.tasks[:room.type_task_count]
@@ -248,23 +258,56 @@ async def active_cleanings(user=Depends(get_current_user)):
     times = await progress.show_times(db, user, reviewer)
     query = {"status": "in_progress"}
     if not reviewer:
-        query["cleaner_id"] = user["_id"]
+        query.update(progress.membership(user))
     rows = db.cleaning_visits.find(query).sort("started_at", -1)
     return [progress.present(row, user, times) async for row in rows]
 
 
-@router.post("/houses/{house_id}/start")
-async def start_cleaning(house_id: UUID, user=Depends(get_current_user)):
+class CleaningTeam(BaseModel):
+    cleaners: list[UUID] = Field(default_factory=list)
+
+
+@router.get("/cleaners")
+async def list_cleaners(user=Depends(get_current_user)):
+    await check(user, "CLEANING_SUBMIT")
+    return await progress.eligible_cleaners(get_database(), user)
+
+
+@router.get("/progress/{visit_id}")
+async def read_ticket(visit_id: UUID, user=Depends(get_current_user)):
     await check(user, "CLEANING_SUBMIT")
     db = get_database()
-    query = {"house_id": house_id, "cleaner_id": user["_id"], "status": "in_progress"}
-    ticket = await db.cleaning_visits.find_one(query)
+    ticket = await db.cleaning_visits.find_one({"_id": visit_id, **progress.membership(user)})
     if not ticket:
+        raise HTTPException(404, "Cleaning ticket unavailable.")
+    return progress.present(ticket, user, await progress.show_times(
+        db, user, "CLEANING_REVIEW" in await user_permissions(user)))
+
+
+@router.post("/houses/{house_id}/start")
+async def start_cleaning(house_id: UUID, data: CleaningTeam | None = None, user=Depends(get_current_user)):
+    await check(user, "CLEANING_SUBMIT")
+    db = get_database()
+    query = {"house_id": house_id, **progress.membership(user), "status": "in_progress"}
+    ticket = await db.cleaning_visits.find_one(query)
+    selected = list(dict.fromkeys(data.cleaners if data else []))
+    members = [user["_id"], *selected]
+    if not ticket:
+        names = [user["full_name"]]
+        if selected:
+            eligible = {row["id"]: row["full_name"] for row in await progress.eligible_cleaners(db, user)}
+            if any(str(uid) not in eligible for uid in selected):
+                raise HTTPException(422, "Choose active cleaners from the list.")
+            if await db.cleaning_visits.find_one({"house_id": house_id, "status": "in_progress",
+                                                 "cleaner_id": {"$in": selected}}):
+                raise HTTPException(409, "A selected cleaner already has a ticket at this house.")
+            names.extend(eligible[str(uid)] for uid in selected)
         house = await db.cleaning_houses.find_one({"_id": house_id})
         if not house or not house["rooms"]:
             raise HTTPException(404, "No checklist available for this house.")
         await catalog.resolve_rooms(db, [house])
-        ticket = dict(query, _id=uuid4(), started_at=utcnow(), cleaner=user["full_name"],
+        ticket = dict(house_id=house_id, cleaner_id=user["_id"], members=members, status="in_progress",
+                      _id=uuid4(), started_at=utcnow(), cleaner=", ".join(names),
                       revision=house.get("revision", 0), checklist=checklist_snapshot(house),
                       checked_at={}, photos={}, total=progress.task_count(house))
         try:
@@ -272,9 +315,11 @@ async def start_cleaning(house_id: UUID, user=Depends(get_current_user)):
         except DuplicateKeyError:
             ticket = await db.cleaning_visits.find_one(query)
             if not ticket:
-                raise HTTPException(409, "Cleaning changed. Refresh and try again.")
+                raise HTTPException(409, "A selected cleaner already has a ticket at this house.")
         else:
             await write_audit("CLEANING_STARTED", user["_id"], "cleaning_visit", ticket["_id"])
+    if selected and set(ticket.get("members", [])) != set(members):
+        raise HTTPException(409, "A cleaning is already in progress. Refresh to resume it.")
     return progress.present(ticket, user, await progress.show_times(
         db, user, "CLEANING_REVIEW" in await user_permissions(user)))
 
@@ -289,15 +334,15 @@ async def update_task(visit_id: UUID, index: int, data: TaskUpdate, user=Depends
     db = get_database()
     if index < 0:
         raise HTTPException(422, "Invalid task.")
-    query = {"_id": visit_id, "cleaner_id": user["_id"], "status": "in_progress",
+    query = {"_id": visit_id, **progress.membership(user), "status": "in_progress",
              "total": {"$gt": index}}
     field = f"checked_at.{index}"
     change = {"$currentDate": {field: True}} if data.checked else {"$unset": {field: ""}}
     result = await db.cleaning_visits.find_one_and_update(
         {**query, field: {"$exists": not data.checked}}, change,
-        projection={"checked_at": 1, "cleaner_id": 1}, return_document=ReturnDocument.AFTER)
+        projection={"checked_at": 1, "cleaner_id": 1, "members": 1, "photos": 1}, return_document=ReturnDocument.AFTER)
     if not result:
-        result = await db.cleaning_visits.find_one(query, {"checked_at": 1, "cleaner_id": 1})
+        result = await db.cleaning_visits.find_one(query, {"checked_at": 1, "cleaner_id": 1, "members": 1, "photos": 1})
         if not result:
             raise HTTPException(409, "Cleaning unavailable. Refresh your checklists.")
     else:
@@ -310,7 +355,7 @@ async def update_task(visit_id: UUID, index: int, data: TaskUpdate, user=Depends
 async def submit(house_id: UUID, data: Visit, user=Depends(get_current_user)):
     await check(user, "CLEANING_SUBMIT")
     db = get_database()
-    query = {"_id": data.id, "house_id": house_id, "cleaner_id": user["_id"]}
+    query = {"_id": data.id, "house_id": house_id, **progress.membership(user)}
     ticket = await db.cleaning_visits.find_one(query)
     if not ticket:
         raise HTTPException(409, "Start or resume a cleaning before submitting.")
@@ -332,10 +377,14 @@ async def submit(house_id: UUID, data: Visit, user=Depends(get_current_user)):
 
 @router.get("/visits")
 async def visits(user=Depends(get_current_user)):
-    await check(user, "CLEANING_REVIEW")
+    await check(user, "CLEANING_SUBMIT", "CLEANING_REVIEW")
     db = get_database()
-    times = await progress.show_times(db, user, True)
-    cursor = db.cleaning_visits.find({"submitted_at": {"$exists": True}}).sort("submitted_at", -1).limit(100)
+    reviewer = user.get("is_super_admin") or "CLEANING_REVIEW" in await user_permissions(user)
+    times = await progress.show_times(db, user, reviewer)
+    query = {"submitted_at": {"$exists": True}}
+    if not reviewer:
+        query.update(progress.membership(user))
+    cursor = db.cleaning_visits.find(query).sort("submitted_at", -1).limit(100)
     return [progress.present(v, user, times) async for v in cursor]
 
 
@@ -363,7 +412,7 @@ async def upload_photo(house_id: UUID, index: int, file: UploadFile,
         if current != (str(previous) if previous else None):
             raise HTTPException(409, "Room photo changed. Refresh and select the replacement again.")
     if visit:
-        active = {"_id": visit, "house_id": house_id, "cleaner_id": user["_id"],
+        active = {"_id": visit, "house_id": house_id, **progress.membership(user),
                   "status": "in_progress", f"checklist.rooms.{index}": {"$exists": True}}
         if not await db.cleaning_visits.find_one(active):
             raise HTTPException(409, "Start or resume this cleaning before uploading.")
@@ -408,9 +457,10 @@ async def room_photo(photo_id: UUID, user=Depends(get_current_user), thumbnail: 
     if not photo:
         raise HTTPException(404, "Photo not found.")
     if photo["visit"] and photo["actor"] != user["_id"]:
-        await check(user, "CLEANING_REVIEW")
-        if not await db.cleaning_visits.find_one({
-                "_id": photo["visit"], f"photos.{photo['room']}": str(photo_id)}):
+        query = {"_id": photo["visit"], f"photos.{photo['room']}": str(photo_id)}
+        if not user.get("is_super_admin") and "CLEANING_REVIEW" not in await user_permissions(user):
+            query.update(progress.membership(user))
+        if not await db.cleaning_visits.find_one(query):
             raise HTTPException(404, "Photo not submitted.")
     if thumbnail:
         content = photo.get("thumbnail")
