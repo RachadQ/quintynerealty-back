@@ -16,6 +16,7 @@ from app.database import (DatabaseUnavailableError, close_database, connect_data
                           database_is_available, get_database)
 from app.routers.auth import router as auth_router
 from app.routers.onedrive import router as onedrive_router
+from app.routers.inventory_requests import router as inventory_router
 from app.routers.cleaning import router as cleaning_router
 from app.routers.vending import router as vending_router
 from app.routers.rbac import router as rbac_router
@@ -111,6 +112,7 @@ app.include_router(vehicles_router)
 app.include_router(onedrive_router)
 app.include_router(vending_router)
 app.include_router(cleaning_router)
+app.include_router(inventory_router)
 
 
 @app.get("/")

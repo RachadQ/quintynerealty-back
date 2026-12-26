@@ -3,20 +3,31 @@ import re
 from io import BytesIO
 
 from fastapi import HTTPException
-from PIL import Image
+from PIL import Image, ImageOps
 
 
-def validate(content, mime):
-    formats = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+def prepare(content: bytes) -> tuple[bytes, str, str]:
+    """Return an oriented, metadata-free thumbnail and the original file type."""
+    formats = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"),
+               "WEBP": ("webp", "image/webp")}
     try:
         with Image.open(BytesIO(content), formats=list(formats)) as image:
-            if formats[image.format] != mime or image.width * image.height > 50000000:
-                raise ValueError
-            extension = image.format.lower()
-            image.verify()
-            return extension
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        raise HTTPException(422, "Choose a valid JPEG, PNG or WebP photo up to 50 megapixels.") from None
+            extension, mime = formats[image.format]
+            # Reduce JPEGs in the decoder, without touching the original bytes.
+            image.draft("RGB", (192, 192))
+            if image.width * image.height > 50_000_000:
+                raise HTTPException(422, "Photo exceeds the safe decoding limit. Choose a smaller image.")
+            image.thumbnail((192, 192), Image.Resampling.LANCZOS)
+            oriented = ImageOps.exif_transpose(image).convert("RGBA")
+            thumb = Image.new("RGB", oriented.size, "white")
+            thumb.paste(oriented, mask=oriented.getchannel("A"))
+            output = BytesIO()
+            thumb.save(output, "JPEG", quality=80, optimize=True)
+            return output.getvalue(), extension, mime
+    except Image.DecompressionBombError:
+        raise HTTPException(422, "Photo exceeds the safe decoding limit. Choose a smaller image.") from None
+    except (OSError, ValueError, SyntaxError, KeyError):
+        raise HTTPException(422, "Cannot read this photo. Export it as JPG, PNG or WebP and try again.") from None
 
 
 def folders(house, index):

@@ -57,3 +57,4 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L131 `token_fingerprint`
 
 main.py registers cleaning_router. models.py RolePermission includes CLEANING_SUBMIT and CLEANING_REVIEW.
+main.py registers inventory_router for Airbnb supply requests.

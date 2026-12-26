@@ -143,3 +143,9 @@ House.validate_links checks bedroom links. upload_photo saves OneDrive reference
 Room.floor is an optional floor label stored with each room and included in visit snapshots.
 Room.normalize_kind accepts custom room types and preserves built-in codes for bedroom and washroom links.
 House.shared_tasks applies to each room. validate_checklists counts shared and local tasks together. checklist_snapshot preserves both for review.
+upload_photo accepts optional owner-scoped reference job IDs and checks the prior photo to avoid stale replacements on retries.
+
+## app/routers/inventory_requests.py
+/airbnb/inventory-requests supports list_requests and request_item with cleaning permissions. Super admins use fulfill_request to mark supplies delivered.
+room_photo checks the same permissions for originals and ?thumbnail=true. upload_photo caches the JPEG thumbnail in cleaning_photos, with lazy backfill for older records.
+GET and POST /cleaning/room-types (room_types, add_room_type) list and immediately register shared custom names for super admins independently of house saves.
