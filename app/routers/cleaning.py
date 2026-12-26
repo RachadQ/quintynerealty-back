@@ -6,7 +6,7 @@ from uuid import UUID, uuid4, uuid5
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from fastapi.concurrency import run_in_threadpool
-from app.services import cleaning_photos, onedrive, room_types as catalog
+from app.services import cleaning_progress as progress, cleaning_photos, onedrive, room_types as catalog
 from app.config import get_settings
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -240,49 +240,103 @@ async def edit_house(house_id: UUID, data: HouseEdit, user=Depends(get_current_u
     return await house_result(db, updated)
 
 
+@router.get("/progress")
+async def active_cleanings(user=Depends(get_current_user)):
+    await check(user, "CLEANING_REVIEW", "CLEANING_SUBMIT")
+    db = get_database()
+    reviewer = user.get("is_super_admin") or "CLEANING_REVIEW" in await user_permissions(user)
+    times = await progress.show_times(db, user, reviewer)
+    query = {"status": "in_progress"}
+    if not reviewer:
+        query["cleaner_id"] = user["_id"]
+    rows = db.cleaning_visits.find(query).sort("started_at", -1)
+    return [progress.present(row, user, times) async for row in rows]
+
+
+@router.post("/houses/{house_id}/start")
+async def start_cleaning(house_id: UUID, user=Depends(get_current_user)):
+    await check(user, "CLEANING_SUBMIT")
+    db = get_database()
+    query = {"house_id": house_id, "cleaner_id": user["_id"], "status": "in_progress"}
+    ticket = await db.cleaning_visits.find_one(query)
+    if not ticket:
+        house = await db.cleaning_houses.find_one({"_id": house_id})
+        if not house or not house["rooms"]:
+            raise HTTPException(404, "No checklist available for this house.")
+        await catalog.resolve_rooms(db, [house])
+        ticket = dict(query, _id=uuid4(), started_at=utcnow(), cleaner=user["full_name"],
+                      revision=house.get("revision", 0), checklist=checklist_snapshot(house),
+                      checked_at={}, photos={}, total=progress.task_count(house))
+        try:
+            await db.cleaning_visits.insert_one(ticket)
+        except DuplicateKeyError:
+            ticket = await db.cleaning_visits.find_one(query)
+            if not ticket:
+                raise HTTPException(409, "Cleaning changed. Refresh and try again.")
+        else:
+            await write_audit("CLEANING_STARTED", user["_id"], "cleaning_visit", ticket["_id"])
+    return progress.present(ticket, user, await progress.show_times(
+        db, user, "CLEANING_REVIEW" in await user_permissions(user)))
+
+
+class TaskUpdate(BaseModel):
+    checked: bool
+
+
+@router.patch("/progress/{visit_id}/tasks/{index}")
+async def update_task(visit_id: UUID, index: int, data: TaskUpdate, user=Depends(get_current_user)):
+    await check(user, "CLEANING_SUBMIT")
+    db = get_database()
+    if index < 0:
+        raise HTTPException(422, "Invalid task.")
+    query = {"_id": visit_id, "cleaner_id": user["_id"], "status": "in_progress",
+             "total": {"$gt": index}}
+    field = f"checked_at.{index}"
+    change = {"$currentDate": {field: True}} if data.checked else {"$unset": {field: ""}}
+    result = await db.cleaning_visits.find_one_and_update(
+        {**query, field: {"$exists": not data.checked}}, change,
+        projection={"checked_at": 1, "cleaner_id": 1}, return_document=ReturnDocument.AFTER)
+    if not result:
+        result = await db.cleaning_visits.find_one(query, {"checked_at": 1, "cleaner_id": 1})
+        if not result:
+            raise HTTPException(409, "Cleaning unavailable. Refresh your checklists.")
+    else:
+        await write_audit("CLEANING_UPDATED", user["_id"], "cleaning_visit", visit_id)
+    return progress.present(result, user, await progress.show_times(
+        db, user, "CLEANING_REVIEW" in await user_permissions(user)))
+
+
 @router.post("/houses/{house_id}/visits")
 async def submit(house_id: UUID, data: Visit, user=Depends(get_current_user)):
     await check(user, "CLEANING_SUBMIT")
     db = get_database()
-    house = await db.cleaning_houses.find_one({"_id": house_id})
-    if not house:
-        raise HTTPException(404, "House not found.")
-    if not house["rooms"]:
-        raise HTTPException(422, "Add a room before starting a cleaning.")
-    if data.revision != house.get("revision", 0):
-        raise HTTPException(409, "Checklist changed. Refresh and review the updated tasks.")
-    shared_count = len(house.get("shared_tasks", []))
-    count = sum(shared_count + len(room["tasks"]) for room in house["rooms"])
-    if sorted(data.completed) != list(range(count)):
+    query = {"_id": data.id, "house_id": house_id, "cleaner_id": user["_id"]}
+    ticket = await db.cleaning_visits.find_one(query)
+    if not ticket:
+        raise HTTPException(409, "Start or resume a cleaning before submitting.")
+    times = await progress.show_times(db, user, "CLEANING_REVIEW" in await user_permissions(user))
+    if ticket.get("submitted_at"):
+        return progress.present(ticket, user, times)
+    if (sorted(data.completed) != list(range(ticket["total"])) or
+            len(ticket["checked_at"]) != ticket["total"]):
         raise HTTPException(422, "Complete every task before submitting.")
-    photos = {}
-    for index, photo_id in data.photos.items():
-        photo = await db.cleaning_photos.find_one({
-            "_id": photo_id, "house_id": house_id, "room": index,
-            "visit": data.id, "actor": user["_id"]})
-        if not photo:
-            raise HTTPException(422, "Photo does not match this room and visit.")
-        photos[str(index)] = str(photo_id)
-    await catalog.resolve_rooms(db, [house])
-    visit = dict(checklist=checklist_snapshot(house), photos=photos, _id=data.id, house_id=house_id, cleaner_id=user["_id"],
-                 cleaner=user["full_name"], submitted_at=utcnow())
-    try:
-        await db.cleaning_visits.insert_one(visit)
-    except DuplicateKeyError:
-        saved = await db.cleaning_visits.find_one({
-            "_id": data.id, "house_id": house_id, "cleaner_id": user["_id"]})
-        if saved:
-            return serialize(saved)
-        raise HTTPException(409, "Submission ID already used.")
+    visit = await db.cleaning_visits.find_one_and_update(
+        {**query, "status": "in_progress", "checked_at": ticket["checked_at"]},
+        {"$set": {"status": "completed", "submitted_at": utcnow()}},
+        return_document=ReturnDocument.AFTER)
+    if not visit:
+        raise HTTPException(409, "Cleaning changed. Refresh and review the checklist.")
     await write_audit("CLEANING_SUBMITTED", user["_id"], "cleaning_visit", data.id)
-    return serialize(visit)
+    return progress.present(visit, user, times)
 
 
 @router.get("/visits")
 async def visits(user=Depends(get_current_user)):
     await check(user, "CLEANING_REVIEW")
-    cursor = get_database().cleaning_visits.find().sort("submitted_at", -1).limit(100)
-    return [serialize(v) async for v in cursor]
+    db = get_database()
+    times = await progress.show_times(db, user, True)
+    cursor = db.cleaning_visits.find({"submitted_at": {"$exists": True}}).sort("submitted_at", -1).limit(100)
+    return [progress.present(v, user, times) async for v in cursor]
 
 
 @router.post("/houses/{house_id}/rooms/{index}/photo")
@@ -308,8 +362,11 @@ async def upload_photo(house_id: UUID, index: int, file: UploadFile,
             return {"id": current}
         if current != (str(previous) if previous else None):
             raise HTTPException(409, "Room photo changed. Refresh and select the replacement again.")
-    if visit and await db.cleaning_visits.find_one({"_id": visit}):
-        raise HTTPException(409, "This visit has already been submitted.")
+    if visit:
+        active = {"_id": visit, "house_id": house_id, "cleaner_id": user["_id"],
+                  "status": "in_progress", f"checklist.rooms.{index}": {"$exists": True}}
+        if not await db.cleaning_visits.find_one(active):
+            raise HTTPException(409, "Start or resume this cleaning before uploading.")
     limit = get_settings().max_upload_bytes
     content = await file.read(limit + 1)
     if len(content) > limit:
@@ -325,7 +382,11 @@ async def upload_photo(house_id: UUID, index: int, file: UploadFile,
     metadata = dict(house_id=house_id, room=index, visit=visit, actor=user["_id"],
                     thumbnail=thumbnail, mime=mime, drive=item["drive_id"], file=item["file_id"])
     await db.cleaning_photos.update_one({"_id": photo_id}, {"$setOnInsert": metadata}, upsert=True)
-    if not visit:
+    if visit:
+        updated = await db.cleaning_visits.update_one(active, {"$set": {f"photos.{index}": str(photo_id)}})
+        if not updated.matched_count:
+            raise HTTPException(409, "Cleaning closed before the photo could be attached.")
+    else:
         field = f"rooms.{index}.photo"
         target = {"_id": house_id}
         if job:

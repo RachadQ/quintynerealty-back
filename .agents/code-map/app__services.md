@@ -144,3 +144,6 @@ prepare makes a metadata-free 192px JPEG thumbnail and identifies the original f
 ## app/services/room_types.py
 ensure_room_types registers legacy names. create and change handle unique active names and soft deletion. bind_rooms and resolve_rooms map current labels to stable references without updating historical visits.
 resolve_rooms makes tasks local when their type is deleted. DEFAULT_LABELS seeds stable built-in codes. change edits or retires their display labels and restore_default makes them available again.
+
+## app/services/cleaning_progress.py
+show_times checks admin or owner access. present strips private times and computes checked indexes. task_count counts snapshot items.

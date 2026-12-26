@@ -5,6 +5,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.audit import write_audit
+from app.services.cleaning_progress import show_times
 from app.database import get_database
 from app.models import ROLE_PERMISSIONS, RoleCreate, RoleUpdate, UserCreate, UserUpdate, serialize, user_document, utcnow
 from app.security import get_current_user, require_permission, user_permissions
@@ -94,7 +95,12 @@ async def update_role(role_id: UUID, payload: RoleUpdate, actor: dict = Depends(
 
 
 @router.get("/audit-logs")
-async def audit_logs(limit: int = 100, _: dict = Depends(require_permission("AUDIT_LOG_READ"))):
+async def audit_logs(limit: int = 100, user: dict = Depends(require_permission("AUDIT_LOG_READ"))):
     limit = max(1, min(limit, 500))
-    return [serialize(item) async for item in get_database().audit_logs.find({"action": {"$nin": ["LOGIN", "LOGOUT"]}}).sort("created_at", -1).limit(limit)]
+    db = get_database()
+    hidden = ["LOGIN", "LOGOUT"]
+    if not await show_times(db, user, "CLEANING_REVIEW" in await user_permissions(user)):
+        hidden.extend(["CLEANING_STARTED", "CLEANING_UPDATED"])
+    cursor = db.audit_logs.find({"action": {"$nin": hidden}}).sort("created_at", -1).limit(limit)
+    return [serialize(item) async for item in cursor]
 

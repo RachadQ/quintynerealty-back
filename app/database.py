@@ -103,6 +103,12 @@ async def ensure_indexes(db: AsyncIOMotorDatabase[Any]) -> None:
     await ensure_employee_role(db)
     await ensure_categories(db)
     await ensure_room_types(db)
+    await db.cleaning_visits.create_indexes([
+        IndexModel([("cleaner_id", ASCENDING), ("house_id", ASCENDING)], unique=True,
+                   partialFilterExpression={"status": "in_progress"}),
+        IndexModel([("status", ASCENDING), ("started_at", -1)]),
+        IndexModel([("submitted_at", -1)]),
+    ])
     await db.receipts.create_indexes([
         IndexModel([("created_by", ASCENDING), ("deleted_at", ASCENDING), ("document_type", ASCENDING),
                     ("incurred_at", DESCENDING)]),
