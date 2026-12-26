@@ -24,7 +24,7 @@ class UserUpdate(BaseModel):
     role_ids: list[UUID] | None = None
 
 
-RolePermission = Literal["CONFIG_USERS_READ", "CONFIG_ROLES_READ", "AUDIT_LOG_READ", "RECEIPTS_READ"]
+RolePermission = Literal["CONFIG_USERS_READ", "CONFIG_ROLES_READ", "AUDIT_LOG_READ", "RECEIPTS_READ", "CLEANING_SUBMIT", "CLEANING_REVIEW"]
 ROLE_PERMISSIONS = frozenset(get_args(RolePermission))
 
 

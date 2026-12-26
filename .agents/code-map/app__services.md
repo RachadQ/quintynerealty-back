@@ -137,3 +137,6 @@ business_totals accepts optional manual business HST.
 - L96 `sync_safely`
 
 - `invoices.py` reads PDFs, classifies purchases and fills missing invoice fields. `invoice_vendor` stops guessing at recipient headings and `_matches_recipient` checks model suggestions. `ocr.py` and `receipt_jobs.py` merge local suggestions with validated `receipt_items.py` model results.
+
+## app/services/cleaning_photos.py
+validate checks room image type and dimensions. folders groups uploads by house and room.

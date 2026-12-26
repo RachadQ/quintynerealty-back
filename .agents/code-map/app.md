@@ -55,3 +55,5 @@ The receipt activity index covers deleted_at, document_type and updated_at.
 - L99 `csrf_protect`
 - L113 `RateLimiter`
 - L131 `token_fingerprint`
+
+main.py registers cleaning_router. models.py RolePermission includes CLEANING_SUBMIT and CLEANING_REVIEW.
